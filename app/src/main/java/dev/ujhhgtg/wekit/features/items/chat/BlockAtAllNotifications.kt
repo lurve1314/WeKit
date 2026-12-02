@@ -14,18 +14,18 @@ import androidx.compose.ui.unit.dp
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.outlined.Chevron_right
 import dev.ujhhgtg.wekit.R
-import dev.ujhhgtg.wekit.dexkit.abc.IResolveDex
-import dev.ujhhgtg.wekit.dexkit.dsl.dexMethod
+import dev.ujhhgtg.wekit.data.KvStore
+import dev.ujhhgtg.wekit.dex.dsl.dexMethod
 import dev.ujhhgtg.wekit.features.api.core.WeDatabaseApi
 import dev.ujhhgtg.wekit.features.api.core.WeMessageApi
 import dev.ujhhgtg.wekit.features.api.core.models.MessageInfo
 import dev.ujhhgtg.wekit.features.core.ApiFeature
 import dev.ujhhgtg.wekit.features.core.ClickableFeature
 import dev.ujhhgtg.wekit.features.core.FeatureCategoryIds
-import dev.ujhhgtg.wekit.preferences.WePrefs
+import dev.ujhhgtg.wekit.i18n.localizedQuantity
 import dev.ujhhgtg.wekit.ui.content.AlertDialogContent
-import dev.ujhhgtg.wekit.ui.content.ContactsSelector
 import dev.ujhhgtg.wekit.ui.content.TextButton
+import dev.ujhhgtg.wekit.ui.content.contacts.ContactsSelector
 import dev.ujhhgtg.wekit.ui.content.m3.BaseWidget
 import dev.ujhhgtg.wekit.ui.content.m3.SegmentedColumn
 import dev.ujhhgtg.wekit.ui.content.m3.SwitchWidget
@@ -36,15 +36,14 @@ import dev.ujhhgtg.wekit.utils.android.showToast
 import dev.ujhhgtg.wekit.utils.strings.isGroupChatWxId
 
 object BlockAtAllNotifications : ClickableFeature() {
-
     override val technicalId = "屏蔽群聊@所有人"
     override val nameRes = R.string.feature_block_at_all_notifications_name
     override val categoryIds = listOf(FeatureCategoryIds.CHAT)
     override val descriptionRes = R.string.feature_block_at_all_notifications_description
 
-    private var useWhitelist by WePrefs.prefOption(KEY_USE_WHITELIST, false)
-    private var whitelist by WePrefs.prefOption(KEY_WHITELIST, emptySet())
-    private var blacklist by WePrefs.prefOption(KEY_BLACKLIST, emptySet())
+    private var useWhitelist by KvStore.prefOption(KEY_USE_WHITELIST, false)
+    private var whitelist by KvStore.prefOption(KEY_WHITELIST, emptySet())
+    private var blacklist by KvStore.prefOption(KEY_BLACKLIST, emptySet())
 
     override fun onClick(context: ComponentActivity) {
         showComposeDialog(context) {
@@ -57,14 +56,22 @@ object BlockAtAllNotifications : ClickableFeature() {
                         item {
                             SwitchWidget(
                                 iconPlaceholder = false,
-                                title = stringResource(
-                                    if (useWhitelistState) R.string.filter_list_whitelist_selected
-                                    else R.string.filter_list_blacklist_selected
-                                ),
-                                description = stringResource(
-                                    if (useWhitelistState) R.string.chat_block_at_all_whitelist_description
-                                    else R.string.chat_block_at_all_blacklist_description
-                                ),
+                                title =
+                                    stringResource(
+                                        if (useWhitelistState) {
+                                            R.string.filter_list_whitelist_selected
+                                        } else {
+                                            R.string.filter_list_blacklist_selected
+                                        },
+                                    ),
+                                description =
+                                    stringResource(
+                                        if (useWhitelistState) {
+                                            R.string.chat_block_at_all_whitelist_description
+                                        } else {
+                                            R.string.chat_block_at_all_blacklist_description
+                                        },
+                                    ),
                                 checked = useWhitelistState,
                                 onCheckedChange = {
                                     useWhitelistState = it
@@ -75,20 +82,30 @@ object BlockAtAllNotifications : ClickableFeature() {
                         item {
                             BaseWidget(
                                 iconPlaceholder = false,
-                                title = stringResource(
-                                    if (useWhitelistState) R.string.filter_list_configure_whitelist
-                                    else R.string.filter_list_configure_blacklist
-                                ),
-                                description = stringResource(R.string.chat_block_at_all_select_groups_hint),
+                                title =
+                                    stringResource(
+                                        if (useWhitelistState) {
+                                            R.string.filter_list_configure_whitelist
+                                        } else {
+                                            R.string.filter_list_configure_blacklist
+                                        },
+                                    ),
+                                description =
+                                    stringResource(R.string.chat_block_at_all_select_groups_hint),
                                 onClick = {
                                     val groups = WeDatabaseApi.getGroups()
-                                    val currentList = if (useWhitelistState) whitelist else blacklist
+                                    val currentList =
+                                        if (useWhitelistState) whitelist else blacklist
                                     showComposeDialog(context) {
                                         ContactsSelector(
-                                            title = stringResource(
-                                                if (useWhitelistState) R.string.filter_list_select_whitelist
-                                                else R.string.filter_list_select_blacklist
-                                            ),
+                                            title =
+                                                stringResource(
+                                                    if (useWhitelistState) {
+                                                        R.string.filter_list_select_whitelist
+                                                    } else {
+                                                        R.string.filter_list_select_blacklist
+                                                    },
+                                                ),
                                             contacts = groups,
                                             initialSelectedWxIds = currentList,
                                             onDismiss = onDismiss,
@@ -99,11 +116,11 @@ object BlockAtAllNotifications : ClickableFeature() {
                                                 blacklist = selectedIds
                                             }
                                             showToast(
-                                                localizedChatQuantity(
+                                                localizedQuantity(
                                                     R.plurals.chat_block_at_all_groups_saved,
                                                     selectedIds.size,
                                                     selectedIds.size,
-                                                )
+                                                ),
                                             )
                                             onDismiss()
                                         }
@@ -128,11 +145,11 @@ object BlockAtAllNotifications : ClickableFeature() {
     }
 
     fun shouldSuppress(groupId: String): Boolean {
-        if (!groupId.isGroupChatWxId || !WePrefs.getBoolOrDef(technicalId, false)) return false
-        return if (WePrefs.getBoolOrDef(KEY_USE_WHITELIST, false)) {
-            groupId !in WePrefs.getStringSetOrDef(KEY_WHITELIST, emptySet())
+        if (!groupId.isGroupChatWxId || !KvStore.getBoolOrDef(technicalId, false)) return false
+        return if (KvStore.getBoolOrDef(KEY_USE_WHITELIST, false)) {
+            groupId !in KvStore.getStringSetOrDef(KEY_WHITELIST, emptySet())
         } else {
-            groupId in WePrefs.getStringSetOrDef(KEY_BLACKLIST, emptySet())
+            groupId in KvStore.getStringSetOrDef(KEY_BLACKLIST, emptySet())
         }
     }
 
@@ -142,8 +159,7 @@ object BlockAtAllNotifications : ClickableFeature() {
 }
 
 /** Installs the notification hooks in both the main and push processes. */
-object BlockAtAllNotificationsRuntime : ApiFeature(), IResolveDex {
-
+object BlockAtAllNotificationsRuntime : ApiFeature() {
     override val technicalId = "群聊@所有人通知拦截服务"
     override val nameRes = R.string.feature_block_at_all_notifications_name
     override val categoryIds = listOf(FeatureCategoryIds.API)
@@ -153,34 +169,27 @@ object BlockAtAllNotificationsRuntime : ApiFeature(), IResolveDex {
     private const val PENDING_TTL_MILLIS = 30_000L
     private const val MAX_PENDING_PER_GROUP = 16
 
-    private data class PendingAtAll(
-        val rawContent: String,
-        val capturedAt: Long,
-    )
+    private data class PendingAtAll(val rawContent: String, val capturedAt: Long)
 
     private val pendingLock = Any()
     private val pendingByGroup = HashMap<String, ArrayDeque<PendingAtAll>>()
 
     private val methodDealNotify by dexMethod {
         searchPackages("com.tencent.mm.booter.notification")
-        matcher {
-            paramCount(6)
-            returnType = "void"
-            usingEqStrings(
-                "jacks dealNotify, talker:%s, msgtype:%d, tipsFlag:%d, isRevokeMesasge:%B content:%s"
-            )
-        }
+        returnType = "void"
+        paramCount = 6
+        usingEqStrings(
+            "jacks dealNotify, talker:%s, msgtype:%d, tipsFlag:%d, isRevokeMesasge:%B content:%s",
+        )
     }
 
     private val methodNotifyForLightPush by dexMethod {
         searchPackages("com.tencent.mm.booter.notification")
-        matcher {
-            paramCount(7)
-            returnType = "void"
-            usingEqStrings(
-                "LightPush [NO NOTIFICATION] Util.isNullOrNil(userName) || Util.isNullOrNil(nickName)"
-            )
-        }
+        returnType = "void"
+        paramCount = 7
+        usingEqStrings(
+            "LightPush [NO NOTIFICATION] Util.isNullOrNil(userName) || Util.isNullOrNil(nickName)",
+        )
     }
 
     override val targetProcesses = setOf(TargetProcess.MAIN, TargetProcess.PUSH)
@@ -188,7 +197,9 @@ object BlockAtAllNotificationsRuntime : ApiFeature(), IResolveDex {
     override fun onEnable() {
         WeMessageApi.methodMsgInfoStorageInsertMessage.hookAfter {
             val message = MessageInfo(args[0]!!)
-            if (message.isSelfSender || !message.isInGroupChat || !message.isNotifyAll) return@hookAfter
+            if (message.isSelfSender || !message.isInGroupChat || !message.isNotifyAll) {
+                return@hookAfter
+            }
             recordPending(message.talker, message.content)
         }
 

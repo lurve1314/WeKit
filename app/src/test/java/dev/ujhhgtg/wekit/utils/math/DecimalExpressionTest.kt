@@ -6,7 +6,6 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 
 class DecimalExpressionTest {
-
     @Test
     fun `evaluates arithmetic with precedence and variables`() {
         assertExpression("value * 2 + 50", "125", "300")
@@ -92,7 +91,9 @@ class DecimalExpressionTest {
     private fun assertExpression(source: String, value: String, expected: String) {
         assertEquals(
             0,
-            expression(source).evaluate(mapOf("value" to value.toBigDecimal())).compareTo(expected.toBigDecimal()),
+            expression(source)
+                .evaluate(mapOf("value" to value.toBigDecimal()))
+                .compareTo(expected.toBigDecimal()),
         )
     }
 

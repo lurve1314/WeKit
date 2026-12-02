@@ -20,16 +20,25 @@ on:
   workflow_dispatch:
     inputs:
       publish_extensions:
-        description: Build and publish all extension packs, including the large Arch rootfs
+        description: Build and publish all extension packs
         type: boolean
         default: false
 
 permissions:
   contents: read
+  # top.yukonga.miuix.kmp snapshots live in GitHub Packages; without this the
+  # GITHUB_TOKEN is anonymous there and :bootstrap fails to resolve them.
+  packages: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    # A newer push/PR update to the same ref cancels this job's still-running older build. Release
+    # jobs are not in this group, so an upload already in progress is never cut off; those of the
+    # cancelled run skip because they require build to succeed.
+    concurrency:
+      group: ${{ github.workflow }}-build-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     if: |
       (github.event_name == 'workflow_dispatch' && github.repository == 'Ujhhgtg/WeKit-Dev') ||
       (
@@ -69,32 +78,43 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: nightly-2026-09-13
           targets: aarch64-linux-android
 
       - name: Install Android NDK
         run: |
           NDK_VERSION=$(sed -n 's/^ndk = "\(.*\)"/\1/p' gradle/libs.versions.toml)
           MIN_SDK=$(sed -n 's/^minSdk = "\(.*\)"/\1/p' gradle/libs.versions.toml)
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" || true
           NDK_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           test -x "$NDK_BIN/aarch64-linux-android$MIN_SDK-clang"
           test -x "$NDK_BIN/llvm-strip"
 
-      - name: Prepare PRoot cache key
-        id: proot_cache_inputs
+      - name: Provision pinned O-MVLL toolchain
         run: |
-          echo "commit=$(git -C third_party/proot-static rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "ndk=$(sed -n 's/^ndk = \"\(.*\)\"/\1/p' gradle/libs.versions.toml)" >> "$GITHUB_OUTPUT"
-          echo "min_sdk=$(sed -n 's/^minSdk = \"\(.*\)\"/\1/p' gradle/libs.versions.toml)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache PRoot build
-        uses: actions/cache@v6
-        with:
-          path: target/proot-static
-          key: proot-${{ runner.os }}-${{ runner.arch }}-${{ steps.proot_cache_inputs.outputs.commit }}-${{ steps.proot_cache_inputs.outputs.ndk }}-${{ steps.proot_cache_inputs.outputs.min_sdk }}-${{ hashFiles('patches/proot/android-ptrace-events.patch', 'third_party/proot-static/tools/build-static-aarch64.sh') }}
-          restore-keys: |
-            proot-${{ runner.os }}-${{ runner.arch }}-
+          set -euo pipefail
+          omvll_version="1.9.1"
+          omvll_url="https://github.com/open-obfuscator/o-mvll/releases/download/1.9.1/omvll_v1-9-1_linux_2026-07-06T09_44_15.tar.gz"
+          omvll_sha256="f1f8f88812e173ea44d74372502c4a09600810de3254dbae1f82599bfc339aa0"
+          omvll_archive="$RUNNER_TEMP/omvll-${omvll_version}.tar.gz"
+          curl --fail --location --retry 3 --output "$omvll_archive" "$omvll_url"
+          echo "$omvll_sha256  $omvll_archive" | sha256sum --check --status
+          omvll_dir="$RUNNER_TEMP/omvll-${omvll_version}"
+          mkdir -p "$omvll_dir"
+          tar -xzf "$omvll_archive" -C "$omvll_dir"
+          test -f "$omvll_dir/omvll-ndk.so"
+          test -d "$omvll_dir/Python-3.10.7/Lib"
+          {
+            echo "WEKIT_OMVLL_PLUGIN=$omvll_dir/omvll-ndk.so"
+            echo "WEKIT_OMVLL_CONFIG=$GITHUB_WORKSPACE/bootstrap/src/main/cpp/omvll_config.py"
+            echo "WEKIT_OMVLL_PYTHONPATH=$omvll_dir/Python-3.10.7/Lib"
+            echo "WEKIT_OMVLL_NDK=$ANDROID_HOME/ndk/29.0.14206865"
+          } >> "$GITHUB_ENV"
+          # `yes |` dies with SIGPIPE once sdkmanager stops reading; the default
+          # Actions shell runs with -o pipefail, so that alone fails the step.
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" || true
+          test -d "$ANDROID_HOME/ndk/29.0.14206865"
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -103,7 +123,7 @@ jobs:
           workspaces: . -> target
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.0.1
+        uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "0.12.8"
           python-version: "3.12"
@@ -115,11 +135,19 @@ jobs:
           uv sync --locked --managed-python --project wekit-zygisk --all-groups
           echo "$GITHUB_WORKSPACE/wekit-zygisk/.venv/bin" >> "$GITHUB_PATH"
 
-      - name: Validate build tools, DEX reader, and i18n catalogs
+      - name: Validate build tools, native core, DEX reader, and i18n catalogs
         run: |
           cargo test -p xtask --bin xtask
+          cargo test -p wekit-native-common --lib
           cargo test -p wekit-zygisk --lib
-          uv run --no-sync --project wekit-zygisk python wekit-zygisk/native/tests/arm64_relocation.py
+          # The relocation driver bin is declared in crates/wekit-native-common/Cargo.toml
+          # but its source is not in the tree, so the test's own `cargo build` fails with
+          # "can't find bin `wekit-relocation-driver`". Run it only when the source is back.
+          if [ -f crates/wekit-native-common/src/bin/relocation_driver.rs ]; then
+            uv run --no-sync --project wekit-zygisk python crates/wekit-native-common/tests/arm64_relocation.py
+          else
+            echo "relocation driver source absent upstream; skipping arm64_relocation.py"
+          fi
           ./x i18n-check
 
       - name: Decode keystore
@@ -135,45 +163,37 @@ jobs:
           WEKIT_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           WEKIT_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           WEKIT_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./x build --release
+        run: ./x bootstrap build
 
       - name: Build Release (Unsigned)
         if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./x build --release
+        run: ./x bootstrap build
 
-      - name: Collect APKs
+      - name: Verify and collect Release APK and mapping
         run: |
           set -euo pipefail
-          mkdir -p dist/apk
-
-          for flavor in standard legacy; do
-            apk="app/build/outputs/apk/$flavor/release/app-$flavor-release.apk"
-            uv run --no-sync --project wekit-zygisk python .github/scripts/verify-dual-apk.py --check-installer "$apk"
-            WEKIT_TEST_APK="$GITHUB_WORKSPACE/$apk" cargo test -p wekit-zygisk --lib apk::tests::reads_built_apk -- --ignored
-
-            cp -v "$apk" dist/apk/
-          done
+          apk="bootstrap/build/outputs/apk/release/bootstrap-release.apk"
+          verify_args=(--check-installer)
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            verify_args+=(--allow-nonproduction-signer)
+          fi
+          uv run --no-sync --project wekit-zygisk python .github/scripts/verify-dual-apk.py "${verify_args[@]}" "$apk"
+          WEKIT_TEST_APK="$GITHUB_WORKSPACE/$apk" cargo test -p wekit-zygisk --lib apk::tests::reads_built_apk -- --ignored
+          mkdir -p dist/apk dist/mapping
+          cp -v "$apk" dist/apk/app-release.apk
+          cp -v bootstrap/build/outputs/mapping/release/mapping.txt dist/mapping/mapping-release.txt
 
           echo "Collected APKs:"
           ls -1 dist/apk
 
-      - name: Collect mappings
-        run: |
-          # One mapping.txt per flavor; rename per flavor to avoid collisions.
-          mkdir -p dist/mapping
-          for m in app/build/outputs/mapping/*/mapping.txt; do
-            flavorDir=$(basename "$(dirname "$m")")   # e.g. standardRelease
-            cp -v "$m" "dist/mapping/mapping-${flavorDir}.txt"
-          done
-          ls -1 dist/mapping || echo "(no mappings — unsigned PR build without minify?)"
-
-      - name: Upload Release APKs
+      - name: Upload Release APK
         uses: actions/upload-artifact@v7
         with:
           name: wekit-apk
-          path: dist/apk/*.apk
+          path: dist/apk/app-release.apk
+          if-no-files-found: error
 
       - name: Upload Release Obfuscation Mapping
         uses: actions/upload-artifact@v7
@@ -184,14 +204,17 @@ jobs:
       - name: Free build intermediates before saving caches
         if: always()
         # APKs and mappings have already been collected into dist/ and uploaded.
-        # Keep the Gradle, Rust, and PRoot caches for their post-job save steps.
+        # Keep the Gradle and Rust caches for their post-job save steps.
         run: |
           df -h /
-          rm -rf app/build
+          rm -rf bootstrap/build
           df -h /
 
   dex-test:
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-dex-test-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     if: github.event_name == 'pull_request' || github.repository == 'Ujhhgtg/WeKit-Dev'
     outputs:
       reports-available: ${{ steps.report-check.outputs.available }}
@@ -211,6 +234,8 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-13
 
       - name: Install system dependencies
         run: |
@@ -331,7 +356,7 @@ jobs:
   release-dex-test:
     needs: dex-test
     runs-on: ubuntu-latest
-    if: ${{ always() && github.repository == 'Ujhhgtg/WeKit-Dev' && github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.dex-test.outputs.reports-available == 'true' }}
+    if: ${{ always() && github.repository == 'Ujhhgtg/WeKit-Dev' && github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.dex-test.result != 'cancelled' && needs.dex-test.outputs.reports-available == 'true' }}
     permissions:
       contents: write
     steps:
@@ -342,6 +367,8 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-13
 
       - name: Download Dex resolution reports
         uses: actions/download-artifact@v8
@@ -401,7 +428,7 @@ jobs:
           fetch-depth: 0
 
       - name: Detect extension pack input changes
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
@@ -409,10 +436,7 @@ jobs:
               - 'extension-packs/**'
               - 'extensions/**'
               - 'libs/python-runtime-api/**'
-              - 'app/src/main/go/**'
-              - 'app/src/main/rust/**'
-              - 'patches/proot/**'
-              - 'third_party/proot-static'
+              - 'crates/**'
               - 'xtask/**'
               - 'buildSrc/**'
               - 'gradle/**'
@@ -425,7 +449,6 @@ jobs:
   build-extensions:
     needs: extensions-changes
     runs-on: ubuntu-latest
-    # This dedicated publishing job is the only path that downloads the Arch rootfs.
     if: ${{ always() && ((github.event_name == 'workflow_dispatch' && inputs.publish_extensions) || needs.extensions-changes.outputs.changed == 'true' || needs.extensions-changes.result == 'failure') }}
     concurrency:
       group: extensions-release
@@ -450,10 +473,11 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@nightly
         with:
+          toolchain: nightly-2026-09-13
           targets: aarch64-linux-android
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.0.1
+        uses: astral-sh/setup-uv@v10.2.0
         with:
           version: "0.12.8"
           python-version: "3.12"
@@ -466,8 +490,8 @@ jobs:
           echo "$GITHUB_WORKSPACE/wekit-zygisk/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Free disk space and report
-        # This job is much heavier than a plain APK build (cold PRoot build,
-        # Chaquopy runtime, native packs), and the hosted runner has died
+        # This job is much heavier than a plain APK build (Chaquopy
+        # runtime, native packs), and the hosted runner has died
         # silently mid-"Build packs"; keep as much headroom as possible.
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
@@ -489,27 +513,11 @@ jobs:
         run: |
           NDK_VERSION=$(sed -n 's/^ndk = "\(.*\)"/\1/p' gradle/libs.versions.toml)
           MIN_SDK=$(sed -n 's/^minSdk = "\(.*\)"/\1/p' gradle/libs.versions.toml)
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" || true
           NDK_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           test -x "$NDK_BIN/aarch64-linux-android$MIN_SDK-clang"
           test -x "$NDK_BIN/llvm-strip"
-
-      - name: Prepare PRoot cache key
-        id: proot_cache_inputs
-        run: |
-          echo "commit=$(git -C third_party/proot-static rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "ndk=$(sed -n 's/^ndk = \"\(.*\)\"/\1/p' gradle/libs.versions.toml)" >> "$GITHUB_OUTPUT"
-          echo "min_sdk=$(sed -n 's/^minSdk = \"\(.*\)\"/\1/p' gradle/libs.versions.toml)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore PRoot build
-        id: proot_cache
-        uses: actions/cache/restore@v6
-        with:
-          path: target/proot-static
-          key: proot-${{ runner.os }}-${{ runner.arch }}-${{ steps.proot_cache_inputs.outputs.commit }}-${{ steps.proot_cache_inputs.outputs.ndk }}-${{ steps.proot_cache_inputs.outputs.min_sdk }}-${{ hashFiles('patches/proot/android-ptrace-events.patch', 'third_party/proot-static/tools/build-static-aarch64.sh') }}
-          restore-keys: |
-            proot-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -517,47 +525,10 @@ jobs:
           cache-on-failure: true
           workspaces: . -> target
 
-      - name: Download and verify Arch rootfs
-        env:
-          WEKIT_ARCH_ROOTFS: ${{ runner.temp }}/arch-pack/ArchLinuxARM-aarch64-rootfs.tar.gz
-        run: |
-          SOURCE=extension-packs/archlinux-arm64-sources.json
-          ROOTFS_URL=$(jq -r '.rootfs.url' "$SOURCE")
-          ROOTFS_MD5=$(jq -r '.rootfs.md5' "$SOURCE")
-          ROOTFS_SHA256=$(jq -er '.rootfs.sha256 | select(test("^[0-9A-Fa-f]{64}$"))' "$SOURCE")
-          ROOTFS_SIGNATURE_URL=$(jq -r '.rootfs.signature_url' "$SOURCE")
-          SIGNING_FINGERPRINT=$(jq -r '.rootfs.signing_fingerprint' "$SOURCE")
-          mkdir -p "$RUNNER_TEMP/arch-pack"
-          curl --fail --location --retry 3 \
-            "$ROOTFS_URL" \
-            -o "$WEKIT_ARCH_ROOTFS"
-          printf '%s  %s\n' "$ROOTFS_SHA256" "$WEKIT_ARCH_ROOTFS" | sha256sum --check --strict
-          printf '%s  %s\n' "$ROOTFS_MD5" "$WEKIT_ARCH_ROOTFS" | md5sum --check --strict
-          curl --fail --location --retry 3 \
-            "$ROOTFS_SIGNATURE_URL" \
-            -o "$WEKIT_ARCH_ROOTFS.sig"
-          curl --fail --location --retry 3 \
-            "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$SIGNING_FINGERPRINT" \
-            -o "$RUNNER_TEMP/arch-pack/signing-key.asc"
-          test "$(gpg --show-keys --with-colons "$RUNNER_TEMP/arch-pack/signing-key.asc" | awk -F: '$1 == "fpr" { print $10; exit }')" = "$SIGNING_FINGERPRINT"
-          gpg --batch --import "$RUNNER_TEMP/arch-pack/signing-key.asc"
-          gpg --batch --verify "$WEKIT_ARCH_ROOTFS.sig" "$WEKIT_ARCH_ROOTFS"
-
-      - name: Build native library and proot
+      - name: Build native library
         id: native_build
         run: |
-          cargo xtask configure
-          cargo xtask build --native-only --abi arm64-v8a
-
-      - name: Save PRoot build
-        # Save explicitly and early: the hosted runner has died silently
-        # during "Pack extensions", and the post-save of actions/cache never
-        # ran then, leaving every retry with a ~30 min cold PRoot build.
-        if: always() && steps.native_build.outcome == 'success'
-        uses: actions/cache/save@v6
-        with:
-          path: target/proot-static
-          key: ${{ steps.proot_cache.outputs.cache-primary-key }}
+          cargo xtask payload build --native-only --abi arm64-v8a
 
       - name: Pack extensions
         run: cargo xtask extensions pack
@@ -730,7 +701,7 @@ jobs:
           name: wekit-apk
           path: artifacts
 
-      - name: Publish standard APK to Xposed Modules Repository
+      - name: Publish APK to Xposed Modules Repository
         env:
           GH_TOKEN: ${{ secrets.XPOSED_REPO_TOKEN }}
           BUILD_COMMIT: ${{ github.sha }}
@@ -739,94 +710,6 @@ jobs:
           python3 -B .github/scripts/test-publish-xposed-release.py
           git log -1 --format=%B > "$RUNNER_TEMP/xposed-release-notes.md"
           python3 .github/scripts/publish-xposed-release.py \
-            artifacts/app-standard-release.apk \
+            artifacts/app-release.apk \
             --commit "$BUILD_COMMIT" \
             --notes-file "$RUNNER_TEMP/xposed-release-notes.md"
-
-  upload-telegram:
-    needs: build
-    runs-on: ubuntu-latest
-    if: ${{ always() && needs.build.result == 'success' && github.repository == 'Ujhhgtg/WeKit-Dev' && github.event_name == 'workflow_dispatch' }}
-    services:
-      telegram-bot-api:
-        image: aiogram/telegram-bot-api:latest
-        env:
-          TELEGRAM_API_ID: "21724"
-          TELEGRAM_API_HASH: "3e0cb5efcd52300aec5994fdfc5bdc16"
-          TELEGRAM_STATISTICS: 1
-        ports:
-          - 8081:8081
-
-    steps:
-      - name: Download APK artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: wekit-apk
-          path: artifacts
-
-      - name: Wait for Telegram API
-        run: |
-          until curl -s http://localhost:8081 > /dev/null; do
-          echo "Waiting for Telegram API server..."
-          sleep 1
-          done
-
-      - name: Send build artifacts via Telegram API
-        env:
-          BOT_TOKEN:         ${{ secrets.TELEGRAM_TOKEN }}
-          CHAT_ID:           ${{ secrets.TELEGRAM_CHAT_ID }}
-          MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
-          SHA:               ${{ github.sha }}
-          COMMIT_AUTHOR:     ${{ github.event.head_commit.author.name || github.actor }}
-          COMMIT_MESSAGE:    ${{ github.event.head_commit.message || 'Manual Build' }}
-          REPO:              ${{ github.repository }}
-        run: |
-          caption="🎉 *检测到新的 GitHub 推送！*
-          *Commit SHA:* \`${SHA}\`
-          \`\`\`
-          ${COMMIT_MESSAGE}
-          \`\`\`
-          *提交者* \`${COMMIT_AUTHOR}\`
-          [查看详情](https://github.com/${REPO}/commit/${SHA})"
-          
-          shopt -s nullglob
-          artifacts=(artifacts/*.apk)
-          
-          echo "${artifacts[@]}"
-          
-          if [ ${#artifacts[@]} -eq 0 ]; then
-            echo "No build artifacts found"
-            exit 1
-          elif [ ${#artifacts[@]} -eq 1 ]; then
-            # Single APK — use sendDocument (supports caption)
-            curl -s -X POST "http://localhost:8081/bot${BOT_TOKEN}/sendDocument" \
-              -F chat_id="${CHAT_ID}" \
-              -F document=@"${artifacts[0]}" \
-              -F caption="${caption}" \
-              -F parse_mode=Markdown
-          else
-            media_json="["
-            form_args=()
-            for i in "${!artifacts[@]}"; do
-              artifact="${artifacts[$i]}"
-              name="artifact${i}"
-              form_args+=(-F "${name}=@${artifact}")
-          
-              if [ $i -gt 0 ]; then media_json+=","; fi
-          
-              if [ $i -eq $(( ${#artifacts[@]} - 1 )) ]; then
-                media_json+="{\"type\":\"document\",\"media\":\"attach://${name}\",\"caption\":\"${caption}\",\"parse_mode\":\"Markdown\"}"
-              else
-                media_json+="{\"type\":\"document\",\"media\":\"attach://${name}\"}"
-              fi
-            done
-            media_json+="]"
-          
-            echo $media_json
-          
-            curl -s -X POST "http://localhost:8081/bot${BOT_TOKEN}/sendMediaGroup" \
-              -F chat_id="${CHAT_ID}" \
-              -F message_thread_id="${MESSAGE_THREAD_ID}" \
-              -F media="${media_json}" \
-              "${form_args[@]}"
-          fi

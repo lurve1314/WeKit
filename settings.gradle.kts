@@ -36,11 +36,6 @@ dependencyResolutionManagement {
                 includeGroup("com.github.topjohnwu.libsu")
             }
         }
-        maven("https://api.xposed.info/") {
-            content {
-                includeGroup("de.robv.android.xposed")
-            }
-        }
         mavenCentral()
         val gprUser = providers.gradleProperty("gpr.user")
             .orElse(providers.environmentVariable("GITHUB_ACTOR"))
@@ -75,6 +70,8 @@ includeBuild("libs/common/scripta")
 
 include(
     ":app",
+    ":bootstrap",
+    ":libs:loader-api",
     ":libs:common:annotation-scanner",
     ":libs:common:stubs",
     ":libs:common:bsh",

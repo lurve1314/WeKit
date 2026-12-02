@@ -2,7 +2,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
-from .dexkit import ClassMatcher, FieldMatcher, MethodMatcher
+from .dex import ResolvedClass, ResolvedField, ResolvedMethod
 
 _T = TypeVar("_T")
 
@@ -48,88 +48,39 @@ class Hooks(Protocol):
     def invoke_original(self, parameter: HookParameter) -> object: ...
     def unhook(self, token: HookToken) -> None: ...
 
-class ResolvedClass(Protocol):
-    descriptor: str
-    name: str
-    hostVersion: str
-    hostBuildTag: str
-
-class ResolvedMember(Protocol):
-    descriptor: str
-    hostVersion: str
-    hostBuildTag: str
-    kind: object
-
-class ResolvedField(Protocol):
-    descriptor: str
-    hostVersion: str
-    hostBuildTag: str
-
 class Dex(Protocol):
     def class_(
         self,
-        matcher: ClassMatcher,
-        *,
-        search_packages: Sequence[str] = ...,
-        exclude_packages: Sequence[str] = ...,
-        ignore_packages_case: bool = ...,
+        spec: Mapping[str, Any],
     ) -> ResolvedClass: ...
     def classes(
         self,
-        matcher: ClassMatcher,
-        *,
-        search_packages: Sequence[str] = ...,
-        exclude_packages: Sequence[str] = ...,
-        ignore_packages_case: bool = ...,
-    ) -> Sequence[ResolvedClass]: ...
+        spec: Mapping[str, Any],
+    ) -> list[ResolvedClass]: ...
     def method(
         self,
-        matcher: MethodMatcher,
-        *,
-        search_packages: Sequence[str] = ...,
-        exclude_packages: Sequence[str] = ...,
-        ignore_packages_case: bool = ...,
-    ) -> ResolvedMember: ...
+        spec: Mapping[str, Any],
+    ) -> ResolvedMethod: ...
     def methods(
         self,
-        matcher: MethodMatcher,
-        *,
-        search_packages: Sequence[str] = ...,
-        exclude_packages: Sequence[str] = ...,
-        ignore_packages_case: bool = ...,
-    ) -> Sequence[ResolvedMember]: ...
+        spec: Mapping[str, Any],
+    ) -> list[ResolvedMethod]: ...
     def constructor(
         self,
-        matcher: MethodMatcher,
-        *,
-        search_packages: Sequence[str] = ...,
-        exclude_packages: Sequence[str] = ...,
-        ignore_packages_case: bool = ...,
-    ) -> ResolvedMember: ...
+        spec: Mapping[str, Any],
+    ) -> ResolvedMethod: ...
     def constructors(
         self,
-        matcher: MethodMatcher,
-        *,
-        search_packages: Sequence[str] = ...,
-        exclude_packages: Sequence[str] = ...,
-        ignore_packages_case: bool = ...,
-    ) -> Sequence[ResolvedMember]: ...
+        spec: Mapping[str, Any],
+    ) -> list[ResolvedMethod]: ...
     def field(
         self,
-        matcher: FieldMatcher,
-        *,
-        search_packages: Sequence[str] = ...,
-        exclude_packages: Sequence[str] = ...,
-        ignore_packages_case: bool = ...,
+        spec: Mapping[str, Any],
     ) -> ResolvedField: ...
     def fields(
         self,
-        matcher: FieldMatcher,
-        *,
-        search_packages: Sequence[str] = ...,
-        exclude_packages: Sequence[str] = ...,
-        ignore_packages_case: bool = ...,
-    ) -> Sequence[ResolvedField]: ...
+        spec: Mapping[str, Any],
+    ) -> list[ResolvedField]: ...
 
 class TaskHandle(Protocol):
     def cancel(self) -> None: ...

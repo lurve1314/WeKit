@@ -2,7 +2,7 @@
 
 本页介绍 WeKit 的开发环境、构建命令和产物。专题说明请参阅：
 
-- [DexKit 解析器测试](linux-dex-test.md)
+- [Dex 解析器测试](linux-dex-test.md)
 - [国际化开发指南](i18n.md)
 - [文档站维护](documentation-site.md)
 - [翻译贡献](../translations/index.md)
@@ -22,7 +22,7 @@ cd WeKit
 |------|------------|
 | JDK | 21 |
 | Android SDK | compile SDK 37、target SDK 37 |
-| Android NDK | `30.0.14904198` |
+| Android NDK | `30.0.16248370` |
 | Rust | 支持 Rust 2024 edition 的 stable 工具链 |
 | CMake / Ninja | 构建 Zygisk 的 LSPlant 依赖; CMake >= 3.28，版本锁定方式见下文 |
 | uv | 使用仓库锁定的 CMake / Ninja，以及运行 Python 原生测试时需要 |
@@ -33,11 +33,11 @@ Zygisk 的 Python 工具依赖由 `wekit-zygisk/pyproject.toml` 和 `uv.lock` �
 执行以下命令，可使用锁定的构建工具完成 APK 构建：
 
 ```bash
-uv run --locked --project wekit-zygisk --group build ./x build
+uv run --locked --project wekit-zygisk --group build ./x bootstrap build
 ```
 
 uv 自动管理 `wekit-zygisk/.venv`。也可将已安装的 CMake 和 Ninja 放入 `PATH` 后
-直接使用 `./x build`。构建会初始化固定版本的 LSPlant 及其运行时子模块，无须拉取
+直接使用 `./x bootstrap build`。构建会初始化固定版本的 LSPlant 及其运行时子模块，无须拉取
 LSPlant 的测试和文档子模块。
 
 ### Arch Linux
@@ -89,13 +89,16 @@ exec cargo xtask "$@"
 
 | 命令 | 用途 |
 |------|------|
-| `./x configure` | 生成 Rust Android linker 配置 |
-| `./x build` | 构建二合一 APK，或仅准备应用与 Zygisk native 库 |
-| `./x run` | 构建并安装 APK；添加 `--zygisk` 则作为模块刷入 |
+| `./x bootstrap build` | 构建公开的二合一 bootstrap APK，或仅准备 Zygisk native 输入 |
+| `./x bootstrap build --local` | 构建内嵌 debug payload 的离线二合一 bootstrap APK；添加 `--release` 则内嵌 release payload |
+| `./x bootstrap install` | 构建并安装 bootstrap APK；`--local` 默认内嵌 debug payload，添加 `--release` 则内嵌 release payload，`--zygisk` 作为模块刷入 |
+| `./x payload build` | 构建私有业务 payload APK |
+| `./x payload publish` | 构建、加密、签名并发布 release payload |
 | `./x check` | 对 Rust native 库执行 `cargo check` |
 | `./x clippy` | 对 Rust native 库执行 `cargo clippy -- -D warnings` |
+| `./x fmt` | 格式化 Rust（`cargo fmt`）与 Kotlin/Gradle（`spotlessApply`）代码 |
 | `./x i18n-check` | 校验 Android 国际化资源目录 |
-| `./x dex-test` | 在桌面测试 DexKit 解析器 |
+| `./x dex-test` | 在桌面测试 Dex 解析器 |
 | `./x dex-report-diff <report...>` | 离线比较版本报告中的方法和构造函数签名 |
 | `./x extensions` | 构建和管理按需下载的扩展包 |
 
@@ -103,91 +106,101 @@ exec cargo xtask "$@"
 
 ### Rust Android 配置
 
-```bash
-./x configure
-```
+`./x bootstrap build`、`./x bootstrap install`、`./x payload build`、`./x check` 和
+`./x clippy` 使用版本目录配置的 NDK，通过子进程环境变量传递 ARM64 工具链，
+不再生成 `.cargo/config.toml`，也不需要预先执行配置命令。`--native-only` 模式使用相同机制。
 
-该命令使用版本目录配置的 NDK，为 ARM64 生成 linker 配置，包括：
+工具链变量包括 `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`、
+`CARGO_TARGET_AARCH64_LINUX_ANDROID_AR`、`CC_aarch64_linux_android`、
+`CXX_aarch64_linux_android` 和 `AR_aarch64_linux_android`；已导出的同名变量优先。
+Zygisk C++ bridge 使用的 `WEKIT_ANDROID_NDK` 和 `WEKIT_ANDROID_API` 始终来自固定 NDK 和最低 API 配置。
 
-```text
-app/src/main/rust/wekit-native/.cargo/config.toml
-wekit-zygisk/native/.cargo/config.toml
-```
-
-完整 APK 模式的 `./x build` 和 `./x run` 会自动执行该步骤。直接运行
-`./x check` 或 `./x clippy` 前应执行一次 `./x configure`；`./x build --native-only` 自动准备配置和应用/Zygisk native 输入。
+旧版本生成的 `crates/wekit-native/.cargo/config.toml` 和
+`crates/wekit-zygisk/.cargo/config.toml` 可以删除。
 
 ## APK
 
-### 变体
-
-模块通过 `entrypoint` flavor 提供两个变体：
-
-- **standard**：包含现代 libxposed API 入口
-  （`entry/lxp/*` 与 `META-INF/xposed/*`）。大多数用户应使用此变体。
-- **legacy**：不包含 libxposed 入口和相关元数据，使框架回退到传统
-  `de.robv.android.xposed` API（`Xp51HookEntry` 与 `assets/xposed_init`）。
-
-两个变体使用同一个 `applicationId`，不能同时安装。
+模块的 libxposed API 入口（`entry/lxp/*` 与 `META-INF/xposed/*`）位于
+`app/src/main/`，要求框架支持 libxposed API 101 或更高版本。
 
 ### 构建
 
 ```bash
-# 两个 flavor 的 debug APK
-./x build
+# release bootstrap APK
+./x bootstrap build
 
-# 两个 flavor 的 release APK
-./x build --release
+# release bootstrap APK，默认内嵌同一提交构建的 debug payload
+./x bootstrap build --local
 
-# 只构建一个 flavor
-./x build --flavor standard
-./x build --flavor legacy --release
+# release bootstrap APK，内嵌同一提交构建的 release payload
+./x bootstrap build --local --release
 
-# 只准备应用与 Zygisk native 库，跳过 Gradle
-./x build --native-only
-./x build --native-only --abi arm64-v8a
+# 只准备 bootstrap 的 Zygisk native 输入，跳过 Gradle
+./x bootstrap build --native-only
+./x bootstrap build --native-only --abi arm64-v8a
+
+# debug/release payload APK
+./x payload build
+./x payload build --release
+
+# 只准备 payload 的应用 native 输入，跳过 Gradle
+./x payload build --native-only
+./x payload build --native-only --abi arm64-v8a
 ```
 
-完整 APK 构建依次执行：
+每个 APK 构建命令依次执行：
 
-1. `./x configure`
-2. 为所选 ABI 准备应用与 Zygisk native 库及所需输入
-3. 将 native 库复制到 `app/src/main/jniLibs/<abi>/`
+1. 根据固定 NDK 和最低 API 配置准备子进程工具链环境
+2. 为所选 ABI 准备该模块所需的 native 输入
+3. 将 native 库复制到对应模块的 `jniLibs/<abi>/`（payload 使用 `app/src/main/jniLibs/`，bootstrap 使用 `bootstrap/src/main/jniLibs/`）
 4. 执行对应的 Gradle `assemble` 任务，在签名前放入模块文件
 
 Rust native 仅支持 `arm64-v8a`。
-`--native-only` 会忽略 `--flavor` 和 `--release`，native 库始终使用 Cargo release
+`--native-only` 会忽略 `--release`，native 库始终使用 Cargo release
 profile。
 
-Gradle 为每个 flavor 输出一个仅包含 ARM64 native 库的 APK：
+Gradle 输出包含 ARM64 APK：
 
 ```text
-app/build/outputs/apk/standard/debug/app-standard-debug.apk
-app/build/outputs/apk/legacy/debug/app-legacy-debug.apk
+app/build/outputs/apk/debug/app-debug.apk
+app/build/outputs/apk/release/app-release.apk
+bootstrap/build/outputs/apk/debug/bootstrap-debug.apk
+bootstrap/build/outputs/apk/release/bootstrap-release.apk
 ```
 
-release 产物位于对应的 `standard/release/` 和 `legacy/release/` 目录。
+发布 payload 时，`payload publish` 会先构建 release payload，再加密、签名并提交到配置的发布服务：
+
+```bash
+./x payload publish
+./x payload publish --prepare-only
+```
+
+旧的服务端 `local` 发布渠道和 `./x payload install` 明文缓存入口已移除。需要不经过网络加载
+载荷时，使用内嵌 release payload 的 `bootstrap-local` 变体。
 
 ### 安装
 
 连接 adb 设备后执行：
 
 ```bash
-# 默认安装 standard debug
-./x run
-./x run --debug
+# 安装普通 release bootstrap
+./x bootstrap install
 
-./x run --flavor standard --release
-./x run --flavor legacy
+# 安装内嵌 debug payload、加载过程完全不触网的内部测试版
+./x bootstrap install --local
+
+# 安装内嵌 release payload 的内部测试版
+./x bootstrap install --local --release
 ```
 
-当前 `run` 命令执行 `installStandardDebug`、`installStandardRelease` 或对应的 legacy
-Gradle 任务。它会先重新构建 ARM64 native 库。
+`bootstrap install` 执行 release/profile 对应的 Gradle 安装任务；`--local` 使用
+`installLocal`，默认自动构建并内嵌 `app-debug.apk`，添加 `--release` 后改为内嵌
+`app-release.apk`。
 
 存在多个 adb 设备时，可通过 `ANDROID_SERIAL` 选择设备：
 
 ```bash
-ANDROID_SERIAL=SERIAL ./x run
+ANDROID_SERIAL=SERIAL ./x bootstrap install
 ```
 
 可选：应用基准配置（Baseline Profile）：
@@ -199,7 +212,6 @@ adb shell cmd package compile -m speed-profile dev.ujhhgtg.wekit
 ### 检查 Rust native 库
 
 ```bash
-./x configure
 ./x check
 ./x clippy
 
@@ -212,46 +224,54 @@ adb shell cmd package compile -m speed-profile dev.ujhhgtg.wekit
 
 ## APK / Zygisk 二合一
 
-所有 standard / legacy、debug / release APK 都同时是可刷入的 Zygisk 模块，仅支持
-`arm64-v8a`。直接安装 APK 用于 Android / Xposed；把同一文件改名 `.zip` 后可通过
+所有 bootstrap debug / release APK 都同时是可刷入的 Zygisk 模块，仅支持
+`arm64-v8a`。直接安装 bootstrap APK 用于 Android / Xposed；把同一文件改名 `.zip` 后可通过
 Magisk、KernelSU 或 APatch 的模块安装入口刷入。首次刷入后在 WebUI 选择注入目标，
-并按管理器要求重启。APK 安装与 Zygisk 刷入分别更新各自部署，不能互相代替。
+并按管理器要求重启。Payload APK 是私有运行时载荷，不直接安装或刷入。
 同一微信实例只启用一种加载方式，操作步骤见 [Zygisk 模式](../zygisk.md)。
 
 ```bash
-# 两个 flavor 的二合一 debug APK
-./x build
+# 二合一 bootstrap release APK
+./x bootstrap build
 
-# 两个 flavor 的二合一 release APK
-./x build --release
+# 二合一离线 bootstrap release APK；自动构建并内嵌 app-release.apk
+./x bootstrap build --local
 
-# 只构建 legacy
-./x build --flavor legacy
-
-# 仅准备应用和 Zygisk native 输入
-./x build --native-only
+# 仅准备 bootstrap 的 Zygisk native 输入
+./x bootstrap build --native-only
 
 # 额外导出注入器的未剥离符号
-./x build --save-symbols
+./x bootstrap build --save-symbols
 
-# 正常 APK 安装；默认 standard debug
-./x run
+# 正常 APK 安装（release）
+./x bootstrap install
+
+# 正常 APK 安装离线 local 变体（debug payload）
+./x bootstrap install --local
+
+# 离线 local 变体（release payload）
+./x bootstrap install --local --release
 
 # 构建同一 APK，以模块方式刷入；仅显式 --reboot 才重启
-./x run --zygisk --device SERIAL --root ksu --reboot
-./x run --zygisk --flavor legacy --release
+./x bootstrap install --zygisk --device SERIAL --root ksu --reboot
+# local 变体同样可作为模块刷入
+./x bootstrap install --zygisk --local
+./x bootstrap install --zygisk --local --release
 ```
 
-APK 仍输出到 `app/build/outputs/apk/<standard|legacy>/<debug|release>/`。
+Bootstrap APK 输出到 `bootstrap/build/outputs/apk/<release|local>/`；payload APK 输出到
+`app/build/outputs/apk/<debug|release>/`。
 符号归档输出到 `target/zygisk-symbols/WeKit-<commit>-arm64-v8a-symbols.zip`。
-注入器始终使用 release profile；`--release` 控制 Android 代码优化。
+Bootstrap 构建始终使用 release profile。`local` 变体默认自动构建并内嵌
+`app-debug.apk`，添加 `--release` 后改为内嵌 `app-release.apk`；两者都完全跳过远程授权和
+载荷下载。内嵌载荷是可直接提取的明文，`local` 产物只能用于内部测试，不得公开发布。
 
 ### 打包与加载
 
 `GenerateZygiskResourcesTask` 将 `wekit-zygisk/template/` 的安装脚本、WebUI 和
 `module.prop` 作为资源加入每个 APK 变体，版本信息取自同一 APK 变体。
 模块文件在 AGP 签名前进入 APK；签名完成后不得再追加文件或重新打包。
-刷入用的 ZIP 与最终 APK 内容完全相同，`./x run --zygisk` 也只在推送到设备时
+刷入用的 ZIP 与最终 APK 内容完全相同，`./x bootstrap install --zygisk` 也只在推送到设备时
 使用 `.zip` 文件名。CI 检查后发布这份 APK，不另行构建或发布模块 ZIP。
 
 模块安装器直接保存原始 APK 为 `$MODPATH/module.apk`，注入器从这份 APK 读取 DEX。
@@ -270,17 +290,19 @@ APK 仍输出到 `app/build/outputs/apk/<standard|legacy>/<debug|release>/`。
 `--root` 和 `--reboot` 仅用于 `--zygisk`。
 不再提供独立 `zygisk` 构建/刷入命令或按修改时间选择旧 ZIP 的选项。
 
-原生调试可在 `wekit-zygisk/native` 中直接运行 `cargo build --target aarch64-linux-android`；
-先用 `./x configure` 准备 NDK 链接配置。正常出包始终使用 `./x build`，确保两个 Rust 库
-都已更新；Gradle 只负责消费这些 native 输入并打包签名。直接 Cargo 构建还需要已
-初始化的 LSPlant 运行时依赖，以及可用的 CMake / Ninja。
+原生调试使用 `./x bootstrap build --native-only`，由构建命令自动准备 NDK 工具链环境。
+正常出 bootstrap 包使用 `./x bootstrap build`，正常出 payload 包使用 `./x payload build`；
+Gradle 只负责消费这些 native 输入并打包签名。在 `crates/wekit-zygisk` 中直接运行
+`cargo build --target aarch64-linux-android` 时，需自行设置上述工具链变量、
+`WEKIT_ANDROID_NDK` 和 `WEKIT_ANDROID_API`，并初始化 LSPlant 运行时依赖、提供可用的 CMake / Ninja。
 
 ### ART Hook 实现与验证
 
 Zygisk 的生命周期、companion IPC、APK 加载、JNI 注册和 ART 符号解析由 Rust
 实现。Java 方法 Hook 使用静态链接到 `libwekit_zygisk.so` 的 LSPlant，原生
-inline hook 由 `wekit-zygisk/native/src/art/inline_hook/` 下的 Rust ARM64 后端
-提供；不再使用原先自研的 ART 方法 Hook，也不再依赖 Dobby。
+inline hook 入口位于 `crates/wekit-zygisk/src/art/inline_hook/`，可执行内存与 ARM64
+重定位与两端共享日志接口由 `crates/wekit-native-common/` 提供；两端仅保留薄日志配置/宏转发层。
+不再使用原先自研的 ART 方法 Hook，也不再依赖 Dobby。
 
 LSPlant 在 `postAppSpecialize` 中、进入模块 Java 代码前初始化。Kotlin
 `IHookBridge` 保留回调优先级、参数和结果修改、调用原方法等接口；移除 Hook
@@ -289,8 +311,9 @@ LSPlant 在 `postAppSpecialize` 中、进入模块 Java 代码前初始化。Kot
 在仓库根目录运行原生桌面验证：
 
 ```bash
+cargo test -p wekit-native-common --lib
 cargo test -p wekit-zygisk --lib
-uv run --locked --project wekit-zygisk --group test python wekit-zygisk/native/tests/arm64_relocation.py
+uv run --locked --project wekit-zygisk --group test python crates/wekit-native-common/tests/arm64_relocation.py
 ```
 
 CI 还对每个产出的 APK 执行 `.github/scripts/verify-dual-apk.py --check-installer`，

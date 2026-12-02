@@ -5,6 +5,10 @@ import dev.ujhhgtg.wekit.extensions.ExtensionPackState.Failed
 import dev.ujhhgtg.wekit.extensions.ExtensionPackState.NotInstalled
 import dev.ujhhgtg.wekit.extensions.ExtensionPackState.Verifying
 import dev.ujhhgtg.wekit.utils.WeLogger
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,14 +23,9 @@ import kotlinx.coroutines.launch
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
-import java.util.concurrent.TimeUnit
 
 /** Generic extension-pack plumbing: remote index, download, verify, install, state, delete. */
 object ExtensionPacks {
-
     private const val TAG = "ExtensionPacks"
 
     /** The persistent "Extensions" prerelease carrying the pack assets and the index. */
@@ -38,7 +37,9 @@ object ExtensionPacks {
     fun byId(id: String): ExtensionPack? = packs.firstOrNull { it.id == id }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val flows = packs.associate { it.id to MutableStateFlow<ExtensionPackState>(NotInstalled) }
+    private val flows = packs.associate {
+        it.id to MutableStateFlow<ExtensionPackState>(NotInstalled)
+    }
     private val downloadJobs = mutableMapOf<String, Job>()
     private val activeCalls = mutableMapOf<String, Call>()
     private val remote = mutableMapOf<String, PackIndexEntry>()
@@ -63,18 +64,19 @@ object ExtensionPacks {
     }
 
     /**
-     * Fetches the remote index and reclassifies every pack against it, turning
-     * up-to-date installs into [ExtensionPackState.UpdateAvailable]. The screen
-     * calls this on open; fetch failures are logged and leave states untouched.
+     * Fetches the remote index and reclassifies every pack against it, turning up-to-date installs
+     * into [ExtensionPackState.UpdateAvailable]. The screen calls this on open; fetch failures are
+     * logged and leave states untouched.
      */
     fun checkUpdates() {
         scope.launch {
-            val index = try {
-                fetchIndex()
-            } catch (e: Exception) {
-                WeLogger.w(TAG, "index fetch failed: ${e.message}")
-                return@launch
-            }
+            val index =
+                try {
+                    fetchIndex()
+                } catch (e: Exception) {
+                    WeLogger.w(TAG, "index fetch failed: ${e.message}")
+                    return@launch
+                }
             synchronized(lock) {
                 remote.clear()
                 index.packs.associateByTo(remote) { it.id }
@@ -117,27 +119,36 @@ object ExtensionPacks {
         return true
     }
 
-    private fun remoteEntryOf(pack: ExtensionPack): PackIndexEntry? = synchronized(lock) { remote[pack.id] }
+    private fun remoteEntryOf(pack: ExtensionPack): PackIndexEntry? =
+        synchronized(lock) { remote[pack.id] }
 
     private fun fetchIndex(): PackIndex {
         val request = Request.Builder().url("$BASE_URL/$INDEX_ASSET").build()
         httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("manifest: HTTP ${response.code}")
-            return PackFs.decodeIndex(response.body.byteStream().readBytes().decodeToString())
+            return PackFs.decodeIndex(
+                response.body.byteStream().readBytes().decodeToString(),
+            )
         }
     }
 
     /** The cached index entry, fetching the index first when it is not cached yet. */
     private suspend fun remoteEntry(pack: ExtensionPack): PackIndexEntry {
-        remoteEntryOf(pack)?.let { return it }
+        remoteEntryOf(pack)?.let {
+            return it
+        }
         val index = fetchIndex()
-        val entry = index.packs.firstOrNull { it.id == pack.id }
-            ?: error("manifest: no entry for ${pack.id}")
+        val entry =
+            index.packs.firstOrNull { it.id == pack.id }
+                ?: error("manifest: no entry for ${pack.id}")
         synchronized(lock) { remote[pack.id] = entry }
         return entry
     }
 
-    private suspend fun downloadInternal(pack: ExtensionPack, flow: MutableStateFlow<ExtensionPackState>) {
+    private suspend fun downloadInternal(
+        pack: ExtensionPack,
+        flow: MutableStateFlow<ExtensionPackState>,
+    ) {
         val staging = pack.stagingDir().also { it.mkdirs() }
         val tmp = File(staging, "download.tmp")
         flow.value = Downloading(0f, 0, 0)
@@ -160,11 +171,12 @@ object ExtensionPacks {
                                 if (count < 0) break
                                 output.write(buffer, 0, count)
                                 downloaded += count
-                                flow.value = Downloading(
-                                    if (total > 0) downloaded.toFloat() / total else 0f,
-                                    downloaded,
-                                    total,
-                                )
+                                flow.value =
+                                    Downloading(
+                                        if (total > 0) downloaded.toFloat() / total else 0f,
+                                        downloaded,
+                                        total,
+                                    )
                             }
                         }
                     }

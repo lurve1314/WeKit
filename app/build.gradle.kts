@@ -12,32 +12,58 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.aboutlibraries)
     alias(libs.plugins.aboutlibraries.android)
+    alias(libs.plugins.hiddenapirefine)
+    alias(libs.plugins.spotless)
 }
 
 // Keep Git values lazy: reading them during configuration invalidates the configuration cache
 // on every commit. Wire these providers into variant/task inputs instead.
-val commitCount = providers.exec {
-    workingDir(rootProject.layout.projectDirectory)
-    commandLine("git", "rev-list", "--count", "HEAD")
-}.standardOutput.asText.map { it.trim().toInt() }
+val commitCount =
+    providers
+        .exec {
+            workingDir(rootProject.layout.projectDirectory)
+            commandLine("git", "rev-list", "--count", "HEAD")
+        }
+        .standardOutput
+        .asText
+        .map { it.trim().toInt() }
 
 // Keep the same short-hash width as xtask's module metadata.
-val gitHash = providers.exec {
-    workingDir(rootProject.layout.projectDirectory)
-    commandLine("git", "rev-parse", "--short=8", "HEAD")
-}.standardOutput.asText.map { it.trim() }
+val gitHash =
+    providers
+        .exec {
+            workingDir(rootProject.layout.projectDirectory)
+            commandLine("git", "rev-parse", "--short=8", "HEAD")
+        }
+        .standardOutput
+        .asText
+        .map { it.trim() }
+
+// Committer timestamp of HEAD in milliseconds, so builds of the same commit are reproducible.
+val commitTimestamp =
+    providers
+        .exec {
+            workingDir(rootProject.layout.projectDirectory)
+            commandLine("git", "log", "-1", "--format=%ct", "HEAD")
+        }
+        .standardOutput
+        .asText
+        .map { it.trim().toLong() * 1000L }
 
 android {
     namespace = libs.versions.namespace.get()
     compileSdk {
-        version = release(libs.versions.compileSdk.get().toInt()) {
-            minorApiLevel = libs.versions.compileSdkMinor.get().toInt()
-        }
+        version =
+            release(
+                libs.versions.compileSdk.get().toInt(),
+            ) {
+                minorApiLevel = libs.versions.compileSdkMinor.get().toInt()
+            }
     }
     ndkVersion = libs.versions.ndk.get()
 
     defaultConfig {
-        applicationId = libs.versions.namespace.get()
+        applicationId = "dev.ujhhgtg.wekit"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
 
@@ -47,7 +73,10 @@ android {
         }
 
         buildConfigField("String", "TAG", "\"WeKit\"")
-        buildConfigField("long", "BUILD_TIMESTAMP", "${System.currentTimeMillis()}L")
+    }
+
+    lint {
+        checkReleaseBuilds = false
     }
 
     splits {
@@ -56,44 +85,54 @@ android {
         }
     }
 
-    // Two entry-point variants:
-    //  - standard: ships the modern libxposed entry point (entry/lxp/* sources +
-    //              META-INF/xposed/*), placed in the `standard` flavor source set.
-    //  - legacy:   omits both, so frameworks with poor libxposed compatibility fall
-    //              back to the traditional de.robv entry (Xp51HookEntry via
-    //              assets/xposed_init, which lives in `main` and is shared by both).
-    flavorDimensions += "entrypoint"
-    productFlavors {
-        create("standard") {
-            dimension = "entrypoint"
-            // ships the libxposed entry point (entry/lxp/* + META-INF/xposed/*)
-            buildConfigField("boolean", "HAS_LIBXPOSED_ENTRY", "true")
-            buildConfigField("String", "FLAVOR_SLUG", "\"standard\"")
-        }
-        create("legacy") {
-            dimension = "entrypoint"
-            // no libxposed entry; framework falls back to the de.robv api
-            buildConfigField("boolean", "HAS_LIBXPOSED_ENTRY", "false")
-            buildConfigField("String", "FLAVOR_SLUG", "\"legacy\"")
-        }
+    lint {
+        // 模块代码运行在宿主 (微信) 进程中, 使用宿主的权限与运行时环境:
+        // 权限检查以模块清单为准会产生误报; 反射调用隐藏/私有 API 是 Xposed 模块的常态。
+        // 自定义 View 仅在代码中构造, 不从 XML 加载; 语言切换由模块自行注入资源而非 Play 分包;
+        // 动态快捷方式是转发给宿主的入口, 无需上报使用记录。
+        disable +=
+            setOf(
+                "MissingPermission",
+                "NotificationPermission",
+                "PrivateApi",
+                "DiscouragedPrivateApi",
+                "SoonBlockedPrivateApi",
+                "BlockedPrivateApi",
+                "ViewConstructor",
+                "ClickableViewAccessibility",
+                "AppBundleLocaleChanges",
+                "ReportShortcutUsage",
+            )
+        lintConfig = file("lint.xml")
     }
 
     sourceSets["main"].jniLibs.directories += "src/main/jniLibs"
+    sourceSets["test"].resources.directories += "src/main/assets"
 
     var foundKeystore = false
 
     @Suppress("LocalVariableName")
     signingConfigs {
-        val _storeFile = System.getenv("WEKIT_KEYSTORE_FILE")
-            ?: runCatching { project.property("WEKIT_KEYSTORE_FILE") }.getOrNull() as? String?
-        val _storePassword = System.getenv("WEKIT_KEYSTORE_PASSWORD")
-            ?: runCatching { project.property("WEKIT_KEYSTORE_PASSWORD") }.getOrNull() as? String?
-        val _keyAlias = System.getenv("WEKIT_KEY_ALIAS")
-            ?: runCatching { project.property("WEKIT_KEY_ALIAS") }.getOrNull() as? String?
-        val _keyPassword = System.getenv("WEKIT_KEY_PASSWORD")
-            ?: runCatching { project.property("WEKIT_KEY_PASSWORD") }.getOrNull() as? String?
+        val _storeFile =
+            System.getenv("WEKIT_KEYSTORE_FILE")
+                ?: runCatching { project.property("WEKIT_KEYSTORE_FILE") }.getOrNull() as? String?
+        val _storePassword =
+            System.getenv("WEKIT_KEYSTORE_PASSWORD")
+                ?: runCatching { project.property("WEKIT_KEYSTORE_PASSWORD") }.getOrNull()
+                    as? String?
+        val _keyAlias =
+            System.getenv("WEKIT_KEY_ALIAS")
+                ?: runCatching { project.property("WEKIT_KEY_ALIAS") }.getOrNull() as? String?
+        val _keyPassword =
+            System.getenv("WEKIT_KEY_PASSWORD")
+                ?: runCatching { project.property("WEKIT_KEY_PASSWORD") }.getOrNull() as? String?
 
-        if (_storeFile != null && _storePassword != null && _keyAlias != null && _keyPassword != null) {
+        if (
+            _storeFile != null &&
+                _storePassword != null &&
+                _keyAlias != null &&
+                _keyPassword != null
+        ) {
             create("release") {
                 foundKeystore = true
                 storeFile = file(_storeFile)
@@ -116,14 +155,23 @@ android {
 
         release {
             optimization.enable = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "payload-rules.pro",
+            )
             signingConfig = signingConfigs.getByName(if (foundKeystore) "release" else "debug")
         }
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.toVersion(libs.versions.jdk.get().toInt())
-        targetCompatibility = JavaVersion.toVersion(libs.versions.jdk.get().toInt())
+        sourceCompatibility =
+            JavaVersion.toVersion(
+                libs.versions.jdk.get().toInt(),
+            )
+        targetCompatibility =
+            JavaVersion.toVersion(
+                libs.versions.jdk.get().toInt(),
+            )
     }
 
     packaging {
@@ -132,27 +180,30 @@ android {
         }
         jniLibs {
             useLegacyPackaging = true
+            excludes += setOf("**/libwekit_zygisk.so", "**/libwekit_loader.so")
         }
-        resources.excludes += listOf(
-            "kotlin/**",
-            "**.bin",
-            "kotlin-tooling-metadata.json",
-            "META-INF/INDEX.LIST",
-            "META-INF/LICENSE.md",
-            // Monet reads host resource tables with default framework loading disabled.
-            "frameworks/android/**",
-            // Monet signs with RSA; Picnic's post-quantum lookup tables are unused.
-            "org/bouncycastle/pqc/crypto/picnic/**"
-        )
-        resources.merges += listOf(
-            "META-INF/io.netty.versions.properties",
-            "META-INF/xposed/*",
-            "org/mozilla/javascript/**"
-        )
+        resources.excludes +=
+            listOf(
+                "kotlin/**",
+                "**.bin",
+                "kotlin-tooling-metadata.json",
+                "META-INF/INDEX.LIST",
+                "META-INF/LICENSE.md",
+                // Monet reads host resource tables with default framework loading disabled.
+                "frameworks/android/**",
+                // Monet signs with RSA; Picnic's post-quantum lookup tables are unused.
+                "org/bouncycastle/pqc/crypto/picnic/**",
+            )
+        resources.merges +=
+            listOf(
+                "META-INF/io.netty.versions.properties",
+                "META-INF/xposed/*",
+                "org/mozilla/javascript/**",
+            )
     }
 
-    @Suppress("UnstableApiUsage")
     androidResources {
+        @Suppress("UnstableApiUsage")
         localeFilters += setOf("zh-rCN", "zh-rTW")
         additionalParameters += listOf("--allow-reserved-package-id", "--package-id", "0x69")
     }
@@ -167,6 +218,9 @@ android {
         unitTests.isReturnDefaultValues = true
         unitTests.all {
             it.useJUnitPlatform()
+            // APK packaging excludes *.bin; native codec fixtures still need them on the test
+            // classpath.
+            it.classpath += files("src/test/resources", "src/main/assets")
         }
     }
 }
@@ -178,120 +232,129 @@ tasks.withType<KotlinCompile> {
 }
 
 val adbProvider = androidComponents.sdkComponents.adb
+
 androidComponents {
     onVariants { variant ->
         variant.outputs.forEach { output ->
             output.versionCode.set(commitCount)
             output.versionName.set(gitHash.map { "git+$it" })
         }
-        variant.buildConfigFields!!.put("COMMIT_HASH", gitHash.map {
-            BuildConfigField("String", "\"$it\"", null)
-        })
-
-        val generateZygiskResources = tasks.register<GenerateZygiskResourcesTask>(
-            "generate${variant.name.replaceFirstChar { it.uppercase() }}ZygiskResources"
-        ) {
-            description = "Generate Zygisk module Resources"
-            templateDir.set(rootProject.layout.projectDirectory.dir("wekit-zygisk/template"))
-            versionCode.set(variant.outputs.single().versionCode)
-            versionName.set(variant.outputs.single().versionName)
-            variantName.set(variant.name)
-            outputDir.set(layout.buildDirectory.dir("generated/zygiskResources/${variant.name}"))
-        }
-        variant.sources.resources!!.addGeneratedSourceDirectory(
-            generateZygiskResources,
-            GenerateZygiskResourcesTask::outputDir
+        variant.buildConfigFields!!.put(
+            "COMMIT_HASH",
+            gitHash.map {
+                BuildConfigField("String", "\"$it\"", null)
+            },
+        )
+        variant.buildConfigFields!!.put(
+            "COMMIT_TIMESTAMP",
+            commitTimestamp.map {
+                BuildConfigField("long", "${it}L", null)
+            },
         )
 
         val kotlinSources = variant.sources.kotlin ?: return@onVariants
 
         kotlinSources.addGeneratedSourceDirectory(
             generateMethodHashes,
-            GenerateMethodHashesTask::outputDir
+            GenerateMethodHashesTask::outputDir,
         )
 
         kotlinSources.addGeneratedSourceDirectory(
             generateNewFeatures,
-            GenerateNewFeaturesTask::outputDir
+            GenerateNewFeaturesTask::outputDir,
         )
     }
 }
 
 // --- tasks ---
 
-val generateMethodHashes = tasks.register<GenerateMethodHashesTask>("generateMethodHashes") {
-    description = "Generate resolveDex() method hashes"
-    group = "wekit"
-    sourceDir.set(file("src/main/java"))
-    outputDir.set(layout.buildDirectory.dir("generated/source/methodhashes"))
-    namespace.set(libs.versions.namespace.get())
-}
+val generateMethodHashes =
+    tasks.register<GenerateMethodHashesTask>("generateMethodHashes") {
+        description = "Generate Dex delegate source hashes"
+        group = "wekit"
+        sourceDir.set(file("src/main/java"))
+        outputDir.set(layout.buildDirectory.dir("generated/source/methodhashes"))
+        namespace.set(libs.versions.namespace.get())
+    }
 
-val validateDesktopDexResolvers = tasks.register<ValidateDesktopDexResolversTask>("validateDesktopDexResolvers") {
-    description = "Validate that Dex resolvers can run without a live WeChat host"
-    group = "verification"
-    sourceDir.set(file("src/main/java"))
-    includePaths.set(
-        providers.gradleProperty("dexResolverValidationInclude")
-            .map { it.split(',').map(String::trim).filter(String::isNotEmpty) }
-            .orElse(emptyList()),
-    )
-}
+val validateDesktopDexResolvers =
+    tasks.register<ValidateDesktopDexResolversTask>("validateDesktopDexResolvers") {
+        description = "Validate that Dex resolvers can run without a live WeChat host"
+        group = "verification"
+        sourceDir.set(file("src/main/java"))
+        includePaths.set(
+            providers
+                .gradleProperty("dexResolverValidationInclude")
+                .map { it.split(',').map(String::trim).filter(String::isNotEmpty) }
+                .orElse(emptyList()),
+        )
+    }
 
 tasks.named("preBuild") {
     dependsOn(validateDesktopDexResolvers)
 }
 
-val generateNewFeatures = tasks.register<GenerateNewFeaturesTask>("generateNewFeatures") {
-    description = "Collect features added within the last 30 days of history"
-    group = "wekit"
-    sourceDir.set(file("src/main/java"))
-    repoDir.set(rootProject.layout.projectDirectory)
-    outputDir.set(layout.buildDirectory.dir("generated/source/newfeatures"))
-    namespace.set(libs.versions.namespace.get())
-    windowDays.set(30)
-    gitHead.set(gitHash)
-}
+val generateNewFeatures =
+    tasks.register<GenerateNewFeaturesTask>("generateNewFeatures") {
+        description = "Collect features added within the last 30 days of history"
+        group = "wekit"
+        sourceDir.set(file("src/main/java"))
+        repoDir.set(rootProject.layout.projectDirectory)
+        outputDir.set(layout.buildDirectory.dir("generated/source/newfeatures"))
+        namespace.set(libs.versions.namespace.get())
+        windowDays.set(30)
+        gitHead.set(gitHash)
+    }
 
-val scriptDeps = configurations.create("scriptDeps") {
-    isCanBeResolved = true
-    isCanBeConsumed = false
-}
+val scriptDeps =
+    configurations.create("scriptDeps") {
+        isCanBeResolved = true
+        isCanBeConsumed = false
+    }
 
-val arsclibSource = configurations.create("arsclibSource") {
-    isCanBeResolved = true
-    isCanBeConsumed = false
-    isTransitive = false
-}
+val arsclibSource =
+    configurations.create("arsclibSource") {
+        isCanBeResolved = true
+        isCanBeConsumed = false
+        isTransitive = false
+    }
 
 // ARSCLib bundles desktop copies of Android/XML Pull APIs. If supplied to R8 as
 // program classes, even AttributeSet::class in host constructor queries gets
 // rewritten to the bundled (obfuscated) copy and no longer matches Android.
-val prepareAndroidArsclib = tasks.register<Jar>("prepareAndroidArsclib") {
-    description = "Prepare Android ARSCLib"
-    from(provider { arsclibSource.map { zipTree(it) } })
-    exclude("android/**", "org/xmlpull/v1/**")
-    archiveFileName.set("arsclib-android.jar")
-    destinationDirectory.set(layout.buildDirectory.dir("generated/arsclib"))
-}
+val prepareAndroidArsclib =
+    tasks.register<Jar>("prepareAndroidArsclib") {
+        description = "Prepare Android ARSCLib"
+        from(provider { arsclibSource.map { zipTree(it) } })
+        exclude("android/**", "org/xmlpull/v1/**")
+        archiveFileName.set("arsclib-android.jar")
+        destinationDirectory.set(layout.buildDirectory.dir("generated/arsclib"))
+    }
 
 // R8/D8 fat jar, resolved through the project repositories (google()).
-val r8Tool = configurations.detachedConfiguration(
-    dependencies.create("com.android.tools:r8:8.7.18"),
-)
-
-val generateScriptDepsDex = tasks.register<GenerateScriptDepsDexTask>("generateScriptDepsDex") {
-    group = "wekit"
-    description = "Compile the script-deps extension pack DEX (fastjson2 + okhttp + kotlin-stdlib)"
-    jars.from(scriptDeps)
-    r8Classpath.from(r8Tool)
-    minApi.set(28)
-    // Bump together with compileSdk when it changes.
-    androidJar.set(
-        androidComponents.sdkComponents.bootClasspath.map { jars -> jars.first().asFile.absolutePath },
+val r8Tool =
+    configurations.detachedConfiguration(
+        dependencies.create("com.android.tools:r8:8.7.18"),
     )
-    outputDir.set(layout.buildDirectory.dir("outputs/script-deps"))
-}
+
+val generateScriptDepsDex =
+    tasks.register<GenerateScriptDepsDexTask>("generateScriptDepsDex") {
+        group = "wekit"
+        description =
+            "Compile the script-deps extension pack DEX (fastjson2 + okhttp + kotlin-stdlib)"
+        jars.from(scriptDeps)
+        r8Classpath.from(r8Tool)
+        minApi.set(
+            libs.versions.minSdk.get().toInt(),
+        )
+        // Bump together with compileSdk when it changes.
+        androidJar.set(
+            androidComponents.sdkComponents.bootClasspath.map { jars ->
+                jars.first().asFile.absolutePath
+            },
+        )
+        outputDir.set(layout.buildDirectory.dir("outputs/script-deps"))
+    }
 
 // --- end tasks ---
 
@@ -313,6 +376,7 @@ dependencies {
     implementation(libs.androidx.compose.foundation)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.exifinterface)
     implementation(libs.androidx.navigationevent.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.compose.runtime)
@@ -321,6 +385,7 @@ dependencies {
     implementation(libs.aboutlibraries.core)
     implementation(libs.aboutlibraries.compose.m3)
     implementation(libs.androidx.profileinstaller)
+    implementation(libs.miuix.ui)
     implementation(libs.miuix.blur)
     implementation(libs.miuix.shader)
     implementation(libs.miuix.nav)
@@ -337,21 +402,23 @@ dependencies {
     implementation(libs.google.protobuf.javalite)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.serialization.protobuf)
-    implementation(libs.mmkv)
+
+    implementation(libs.dexsql.android)
 
     implementation(project(":libs:common:bsh"))
     add(arsclibSource.name, libs.arsclib)
     implementation(files(prepareAndroidArsclib))
-    implementation(libs.apksig)
     implementation(libs.bouncycastle.prov)
     implementation(libs.bouncycastle.pkix)
 
-    compileOnly(libs.legacyxposed.api)
     compileOnly(libs.libxposed.api)
     implementation(libs.libxposed.service)
-    implementation(libs.dexkit)
+    compileOnly(kotlin("reflect"))
+    compileOnly(project(":libs:loader-api"))
+    testImplementation(project(":libs:loader-api"))
     implementation(libs.hiddenapibypass)
-    implementation(project(":libs:common:reflekt"))
+    compileOnly(project(":libs:common:reflekt"))
+    testImplementation(project(":libs:common:reflekt"))
     implementation(libs.libsu.core)
     implementation(libs.dexmaker)
     implementation(project(":libs:common:annotation-scanner"))
@@ -392,42 +459,52 @@ dependencies {
     implementation(libs.osmdroid.android)
 
     compileOnly(project(":libs:common:stubs"))
+    implementation(libs.hiddenapirefine.runtime)
 
     testImplementation(libs.junit.jupiter)
     testImplementation(project(":libs:common:stubs"))
-    testImplementation(libs.legacyxposed.api)
     testImplementation(libs.libxposed.api)
     testImplementation(libs.sqlite.jdbc)
+    // Host JNI library, picked up by DexSqlLibrary's bundled-natives path in the dex-test worker.
+    testRuntimeOnly(libs.dexsql.natives)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 
-val dexTestWorkerProperties = listOf(
-    "wekit.dexTest.apk",
-    "wekit.dexTest.nativeLibrary",
-    "wekit.dexTest.report",
-    "wekit.dexTest.dexKitVersion",
-    "wekit.dexTest.dexKitRevision",
-    "wekit.dexTest.versionCode",
-    "wekit.dexTest.versionName",
-    "wekit.dexTest.buildTag",
-    "wekit.dexTest.isGooglePlay",
-    "wekit.dexTest.features",
-    "wekit.dexTest.workers",
-)
+val dexTestWorkerProperties =
+    listOf(
+        "wekit.dexTest.apk",
+        "wekit.dexTest.report",
+        "wekit.dexTest.engineVersion",
+        "wekit.dexTest.engineRevision",
+        "wekit.dexTest.versionCode",
+        "wekit.dexTest.versionName",
+        "wekit.dexTest.buildTag",
+        "wekit.dexTest.isGooglePlay",
+        "wekit.dexTest.features",
+        "wekit.dexTest.workers",
+    )
 val dexTestWorker = providers.gradleProperty("dexTestWorker").map(String::toBoolean).orElse(false)
 val monetCorpus = providers.gradleProperty("wekit.monetCorpus").map(String::toBoolean).orElse(false)
 
 tasks.withType<Test>().configureEach {
     systemProperty("wekit.monetCorpus", monetCorpus.get())
+    systemProperty(
+        "wekit.monetRuntime.dump",
+        providers.gradleProperty("wekit.monetRuntime.dump").orNull.orEmpty(),
+    )
     // Monet resource-graph tests load complete host APKs.
     maxHeapSize = "4g"
     if (dexTestWorker.get()) {
         filter {
             includeTestsMatching("dev.ujhhgtg.wekit.dextest.DexTestWorkerTest")
         }
-        dexTestWorkerProperties.forEach { propertyName ->
-            systemProperty(propertyName, providers.gradleProperty(propertyName).orNull.orEmpty())
-        }
+        jvmArgumentProviders.add(
+            objects.newInstance<JvmSystemPropertyArgumentProvider>().apply {
+                dexTestWorkerProperties.forEach { propertyName ->
+                    properties.put(propertyName, providers.gradleProperty(propertyName).orElse(""))
+                }
+            },
+        )
         outputs.upToDateWhen { false }
     } else {
         filter {
@@ -444,6 +521,37 @@ configurations.all {
 tasks.withType<KotlinJvmCompile>().configureEach {
     compilerOptions {
         freeCompilerArgs.add("-opt-in=androidx.compose.material3.ExperimentalMaterial3Api")
-        freeCompilerArgs.add("-opt-in=androidx.compose.material3.ExperimentalMaterial3ExpressiveApi")
+        freeCompilerArgs.add(
+            "-opt-in=androidx.compose.material3.ExperimentalMaterial3ExpressiveApi",
+        )
+        freeCompilerArgs.add("-opt-in=kotlin.io.path.ExperimentalPathApi")
+        freeCompilerArgs.add("-opt-in=kotlinx.serialization.ExperimentalSerializationApi")
+    }
+}
+
+// The bootstrap owns these exact runtime definitions. Keep them available to the compiler,
+// but exclude stdlib pulled transitively by Compose/other payload-only libraries from DEX.
+configurations
+    .matching { it.name == "debugRuntimeClasspath" || it.name == "releaseRuntimeClasspath" }
+    .configureEach {
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib")
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk7")
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk8")
+        exclude(group = "org.jetbrains.kotlin", module = "kotlin-reflect")
+    }
+
+spotless {
+    kotlin {
+        target("**/*.kt")
+        ktfmt().kotlinlangStyle()
+    }
+
+    kotlinGradle {
+        target("**/*.gradle.kts")
+        ktfmt().kotlinlangStyle()
+    }
+
+    java {
+        googleJavaFormat()
     }
 }
