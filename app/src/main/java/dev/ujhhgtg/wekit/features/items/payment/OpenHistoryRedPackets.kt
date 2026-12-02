@@ -31,29 +31,28 @@ import dev.ujhhgtg.wekit.features.api.ui.WeContactPrefsScreenApi
 import dev.ujhhgtg.wekit.features.api.ui.WeCurrentConversationApi
 import dev.ujhhgtg.wekit.features.core.FeatureCategoryIds
 import dev.ujhhgtg.wekit.features.core.SwitchFeature
+import dev.ujhhgtg.wekit.i18n.localizedString
 import dev.ujhhgtg.wekit.ui.content.AlertDialogContent
 import dev.ujhhgtg.wekit.ui.content.TextButton
 import dev.ujhhgtg.wekit.ui.utils.showComposeDialog
 import dev.ujhhgtg.wekit.utils.WeLogger
-import dev.ujhhgtg.wekit.utils.android.runOnUiThread
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import dev.ujhhgtg.wekit.utils.android.postOnUiThread
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 object OpenHistoryRedPackets : SwitchFeature(), WeContactPrefsScreenApi.IContactInfoProvider {
-
     override val technicalId = "捡漏历史红包"
     override val nameRes = R.string.feature_open_history_red_packets_name
     override val categoryIds = listOf(FeatureCategoryIds.PAYMENT)
     override val descriptionRes = R.string.feature_open_history_red_packets_description
 
     private const val TAG = "OpenHistoryRedPackets"
-    private const val PREF_KEY = "open_history_red_packets"
 
     // 微信红包超过 24 小时即过期, 扫描更早的消息没有意义
     private const val RED_PACKET_EXPIRY_MILLIS = 24L * 60 * 60 * 1000
@@ -69,7 +68,7 @@ object OpenHistoryRedPackets : SwitchFeature(), WeContactPrefsScreenApi.IContact
         val msgType: Int,
         val channelId: Int,
         val headImg: String = "",
-        val nickName: String = ""
+        val nickName: String = "",
     )
 
     private data class HistoryLog(
@@ -91,11 +90,19 @@ object OpenHistoryRedPackets : SwitchFeature(), WeContactPrefsScreenApi.IContact
 
             thread(name = "OpenHistoryRedPacketThread") {
                 try {
-                    val openReq = WePaymentApi.classOpenLuckyMoney.clazz.createInstance(
-                        info.msgType, info.channelId, info.sendId, info.nativeUrl,
-                        info.headImg, info.nickName, info.talker,
-                        "v1.0", timingIdentifier, ""
-                    )
+                    val openReq =
+                        WePaymentApi.classOpenLuckyMoney.clazz.createInstance(
+                            info.msgType,
+                            info.channelId,
+                            info.sendId,
+                            info.nativeUrl,
+                            info.headImg,
+                            info.nickName,
+                            info.talker,
+                            "v1.0",
+                            timingIdentifier,
+                            "",
+                        )
                     WeNetSceneApi.sendNetScene(openReq)
                 } catch (e: Throwable) {
                     WeLogger.e(TAG, "failed to open request", e)
@@ -123,12 +130,24 @@ object OpenHistoryRedPackets : SwitchFeature(), WeContactPrefsScreenApi.IContact
                 2 -> {
                     val amount = json.optInt("amount", 0)
                     val displayAmount = amount / 100.0
-                    updateLog(R.string.payment_history_receive_success, info.nickName, displayAmount)
+                    updateLog(
+                        R.string.payment_history_receive_success,
+                        info.nickName,
+                        displayAmount,
+                    )
                 }
 
-                3 -> updateLog(R.string.payment_history_expired, info.nickName)
-                4 -> updateLog(R.string.payment_history_empty, info.nickName)
-                else -> updateLog(R.string.payment_history_unknown_status, info.nickName, receiveStatus)
+                3 -> {
+                    updateLog(R.string.payment_history_expired, info.nickName)
+                }
+
+                4 -> {
+                    updateLog(R.string.payment_history_empty, info.nickName)
+                }
+
+                else -> {
+                    updateLog(R.string.payment_history_unknown_status, info.nickName, receiveStatus)
+                }
             }
         }
     }
@@ -138,27 +157,23 @@ object OpenHistoryRedPackets : SwitchFeature(), WeContactPrefsScreenApi.IContact
         currentRedPacketMap.clear()
     }
 
-    override fun getContactInfoItem(activity: Activity): List<WeContactPrefsScreenApi.PreferenceItem> {
+    override fun getContactInfoItem(
+        activity: Activity,
+    ): List<WeContactPrefsScreenApi.PreferenceItem> {
         val convId = WeCurrentConversationApi.value
         if (convId.isEmpty()) return emptyList()
 
         return listOf(
             WeContactPrefsScreenApi.PreferenceItem(
-                key = PREF_KEY,
-                title = activity.localizedPaymentString(R.string.feature_open_history_red_packets_name),
-                position = 1
-            )
+                title = activity.localizedString(R.string.feature_open_history_red_packets_name),
+                position = 1,
+                onClick = onClick@{ activity ->
+                        val clickedConvId = WeCurrentConversationApi.value
+                        if (clickedConvId.isEmpty()) return@onClick
+                        showProgressDialog(activity, clickedConvId)
+                    },
+            ),
         )
-    }
-
-    override fun onItemClick(activity: Activity, key: String): Boolean {
-        if (key != PREF_KEY) return false
-
-        val convId = WeCurrentConversationApi.value
-        if (convId.isEmpty()) return true
-
-        showProgressDialog(activity, convId)
-        return true
     }
 
     private suspend fun scanConversation(convId: String): Int {
@@ -222,19 +237,27 @@ object OpenHistoryRedPackets : SwitchFeature(), WeContactPrefsScreenApi.IContact
                 updateLog(R.string.payment_history_found, nickName)
             }
 
-            currentRedPacketMap[sendId] = RedPacketInfo(
-                sendId = sendId,
-                nativeUrl = nativeUrl,
-                talker = msg.talker,
-                msgType = msgType,
-                channelId = channelId,
-                headImg = headImg,
-                nickName = nickName
-            )
+            currentRedPacketMap[sendId] =
+                RedPacketInfo(
+                    sendId = sendId,
+                    nativeUrl = nativeUrl,
+                    talker = msg.talker,
+                    msgType = msgType,
+                    channelId = channelId,
+                    headImg = headImg,
+                    nickName = nickName,
+                )
 
-            val req = WePaymentApi.classReceiveLuckyMoney.clazz.createInstance(
-                msgType, channelId, sendId, nativeUrl, 1, "v1.0", msg.talker
-            )
+            val req =
+                WePaymentApi.classReceiveLuckyMoney.clazz.createInstance(
+                    msgType,
+                    channelId,
+                    sendId,
+                    nativeUrl,
+                    1,
+                    "v1.0",
+                    msg.talker,
+                )
             WeNetSceneApi.sendNetScene(req)
         } catch (e: Throwable) {
             WeLogger.e(TAG, "failed to parse history red packet message", e)
@@ -242,7 +265,7 @@ object OpenHistoryRedPackets : SwitchFeature(), WeContactPrefsScreenApi.IContact
     }
 
     private fun updateLog(@StringRes messageRes: Int, vararg formatArgs: Any) {
-        runOnUiThread {
+        postOnUiThread {
             logList.add(HistoryLog(messageRes, formatArgs.toList()))
         }
     }
@@ -266,9 +289,10 @@ object OpenHistoryRedPackets : SwitchFeature(), WeContactPrefsScreenApi.IContact
 
             LaunchedEffect(convId) {
                 try {
-                    val completionMessage = withContext(Dispatchers.Default) {
-                        scanConversation(convId)
-                    }
+                    val completionMessage =
+                        withContext(Dispatchers.Default) {
+                            scanConversation(convId)
+                        }
                     logList.add(HistoryLog(completionMessage))
                 } catch (e: CancellationException) {
                     throw e
@@ -296,13 +320,12 @@ object OpenHistoryRedPackets : SwitchFeature(), WeContactPrefsScreenApi.IContact
                 text = {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier
-                            .fillMaxWidth(0.96f)
-                            .fillMaxHeight(0.92f),
+                        modifier = Modifier.fillMaxWidth(0.96f).fillMaxHeight(0.92f),
                     ) {
                         items(logList) { log ->
                             Text(
-                                text = stringResource(log.messageRes, *log.formatArgs.toTypedArray()),
+                                text =
+                                    stringResource(log.messageRes, *log.formatArgs.toTypedArray()),
                                 modifier = Modifier.padding(vertical = 2.dp),
                             )
                         }
@@ -310,13 +333,15 @@ object OpenHistoryRedPackets : SwitchFeature(), WeContactPrefsScreenApi.IContact
                 },
                 dismissButton = {
                     if (!isScanning) {
-                        TextButton(onClick = {
-                            onDismiss()
-                        }) {
+                        TextButton(
+                            onClick = {
+                                onDismiss()
+                            },
+                        ) {
                             Text(stringResource(R.string.dialog_close))
                         }
                     }
-                }
+                },
             )
         }
     }

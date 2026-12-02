@@ -1,8 +1,10 @@
 package dev.ujhhgtg.wekit.ui.content.m3
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -16,6 +18,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -37,9 +41,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
@@ -49,60 +54,92 @@ import dev.ujhhgtg.wekit.ui.content.m3AppBarBlur
 import dev.ujhhgtg.wekit.ui.content.m3AppBarColor
 import dev.ujhhgtg.wekit.ui.content.m3BackdropLayer
 import dev.ujhhgtg.wekit.ui.content.rememberMaterial3BlurBackdrop
+import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.nav.gesture.WindowNavigationEventBridge
 
 /** Bottom padding so scrollable content clears the system nav bar comfortably. */
 val SETTINGS_CONTENT_BOTTOM_INSET = 32.dp
 
 /**
- * Shared settings scaffold: collapsing blurred
- * [ExpressiveCollapsingTopAppBar] with an optional back button + a scroll-through-blur [LazyColumn], mirroring
+ * Shared settings scaffold: collapsing blurred [ExpressiveCollapsingTopAppBar] with an optional
+ * back button + a scroll-through-blur [LazyColumn], mirroring
  * [dev.ujhhgtg.wekit.activity.settings.M3ListScaffold] with back and action callbacks.
+ *
+ * A [pinnedHeader] stays below the app bar while the list scrolls under both; they then share one
+ * Gaussian blur (like `LogsPager`'s tab row), since a progressive blur would fade out behind the
+ * header. [overlay] is drawn above the list, inside the scaffold's content padding.
  */
 @Composable
 fun SettingsScaffold(
     title: String,
     onBack: (() -> Unit)?,
     actions: @Composable RowScope.() -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
+    pinnedHeader: (@Composable ColumnScope.() -> Unit)? = null,
+    overlay: @Composable BoxScope.() -> Unit = {},
+    floatingActionButton: @Composable () -> Unit = {},
+    snackbarHost: @Composable () -> Unit = {},
     content: LazyListScope.() -> Unit,
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
+    val scrollBehavior =
+        TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     val barBackdrop = rememberMaterial3BlurBackdrop()
     Scaffold(
-        modifier = Modifier
-            .fillMaxSize()
-            .nestedScroll(scrollBehavior.nestedScrollConnection),
+        modifier = Modifier.fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        floatingActionButton = floatingActionButton,
+        snackbarHost = snackbarHost,
         topBar = {
-            ExpressiveCollapsingTopAppBar(
-                modifier = Modifier.m3AppBarBlur(barBackdrop),
-                title = title,
-                navigationIcon = {
-                    if (onBack != null) {
-                        ExpressiveBackButton(onClick = onBack)
-                    }
-                },
-                actions = actions,
-                scrollBehavior = scrollBehavior,
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = barBackdrop.m3AppBarColor(),
-                    scrolledContainerColor = barBackdrop.m3AppBarColor(),
-                ),
-            )
+            val appBar: @Composable (Modifier) -> Unit = { modifier ->
+                ExpressiveCollapsingTopAppBar(
+                    modifier = modifier,
+                    title = title,
+                    navigationIcon = {
+                        if (onBack != null) {
+                            ExpressiveBackButton(onClick = onBack)
+                        }
+                    },
+                    actions = actions,
+                    scrollBehavior = scrollBehavior,
+                    colors =
+                        TopAppBarDefaults.topAppBarColors(
+                            containerColor = barBackdrop.m3AppBarColor(),
+                            scrolledContainerColor = barBackdrop.m3AppBarColor(),
+                        ),
+                )
+            }
+            if (pinnedHeader == null) {
+                appBar(Modifier.m3AppBarBlur(barBackdrop))
+            } else {
+                Column(
+                    modifier =
+                        Modifier.m3AppBarBlur(barBackdrop, progressive = false)
+                            .background(barBackdrop.m3AppBarColor()),
+                ) {
+                    appBar(Modifier)
+                    pinnedHeader()
+                }
+            }
         },
     ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .m3BackdropLayer(barBackdrop),
-            contentPadding = innerPadding,
-            content = content,
-        )
+        Box(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().m3BackdropLayer(barBackdrop),
+                state = listState,
+                contentPadding = innerPadding,
+                content = content,
+            )
+            Box(
+                modifier = Modifier.fillMaxSize().padding(innerPadding),
+                content = overlay,
+            )
+        }
     }
 }
 
 /**
- * Full-viewport empty state for a settings list: centered title, optional message,
- * and optional filled action button.
+ * Full-viewport empty state for a settings list: centered title, optional message, and optional
+ * filled action button.
  */
 @Composable
 fun LazyItemScope.SettingsEmptyState(
@@ -167,11 +204,12 @@ fun SettingsConfirmDialog(
                 } else {
                     Text(
                         text = confirmLabel,
-                        color = if (destructive) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            LocalContentColor.current
-                        },
+                        color =
+                            if (destructive) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                LocalContentColor.current
+                            },
                     )
                 }
             }
@@ -186,8 +224,8 @@ fun SettingsConfirmDialog(
  * Back guard shared by the detail screens' creation mode: while [guardActive] (a savable but
  * unsaved draft), every back attempt — scaffold back button or system gesture — opens a
  * confirm-discard dialog instead of leaving; otherwise back passes straight through. Returns the
- * guarded callback to hand to [SettingsScaffold]'s onBack. Dialog copy defaults to the
- * creation wording; override the labels for other guard kinds (e.g. discarding edits).
+ * guarded callback to hand to [SettingsScaffold]'s onBack. Dialog copy defaults to the creation
+ * wording; override the labels for other guard kinds (e.g. discarding edits).
  */
 @Composable
 fun rememberCreationBackGuard(
@@ -215,7 +253,9 @@ fun rememberCreationBackGuard(
     return { if (guardActive) showDiscard = true else onBack() }
 }
 
-/** Compact list action button with a leading icon that swaps to a progress spinner while loading. */
+/**
+ * Compact list action button with a leading icon that swaps to a progress spinner while loading.
+ */
 @Composable
 fun SettingsListActionButton(
     label: String,
@@ -249,15 +289,13 @@ fun SettingsListActionButton(
 
 /** Horizontal wrapper for paired list actions, applying content padding and the bottom inset. */
 @Composable
-fun SettingsActionRow(
-    modifier: Modifier = Modifier,
-    content: @Composable RowScope.() -> Unit,
-) {
+fun SettingsActionRow(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .padding(bottom = SETTINGS_CONTENT_BOTTOM_INSET),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = SETTINGS_CONTENT_BOTTOM_INSET),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         content = content,
     )
@@ -269,17 +307,29 @@ fun SettingsEditorSheet(
     show: Boolean,
     title: String,
     onDismiss: () -> Unit,
-    bottomBar: @Composable () -> Unit,
+    bottomBar: @Composable (dismiss: () -> Unit, finish: (() -> Unit) -> Unit) -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (!show) return
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberBottomSheetState(
+    val sheetState =
+        rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
-        ),
+        )
+    val scope = rememberCoroutineScope()
+
+    fun finish(action: () -> Unit) {
+        scope.launch {
+            sheetState.hide()
+            if (!sheetState.isVisible) action()
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
     ) {
+        WindowNavigationEventBridge()
         Column(Modifier.fillMaxWidth()) {
             Text(
                 text = title,
@@ -287,19 +337,16 @@ fun SettingsEditorSheet(
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp),
             )
             Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 24.dp),
+                modifier =
+                    Modifier.weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp),
                 content = content,
             )
             Box(
-                Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(top = 8.dp),
+                Modifier.fillMaxWidth().navigationBarsPadding().padding(top = 8.dp),
             ) {
-                bottomBar()
+                bottomBar({ finish(onDismiss) }, ::finish)
             }
         }
     }

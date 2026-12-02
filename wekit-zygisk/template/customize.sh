@@ -26,7 +26,8 @@ for entry in module.prop customize.sh uninstall.sh sepolicy.rule config.sh actio
   webroot/js/app.js webroot/js/kernelsu.js \
   META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script \
   AndroidManifest.xml classes.dex resources.arsc \
-  lib/arm64-v8a/libwekit_native.so lib/arm64-v8a/libwekit_zygisk.so
+  lib/arm64-v8a/libwekit_loader.so \
+  lib/arm64-v8a/libandroidx.graphics.path.so lib/arm64-v8a/libwekit_zygisk.so
 do
   # BusyBox unzip may return success when a requested name matches no entry.
   # All required names are fixed and contain no whitespace.
@@ -71,6 +72,10 @@ mv -f "$MODPATH/module.apk.tmp" "$MODPATH/module.apk" || abort "! 无法写入 W
 rm -rf "$MODPATH/payload"
 rm -f "$MODPATH/post-fs-data.sh" "$MODPATH/service.sh" "$MODPATH/verify.sh"
 
+# SKIPUNZIP=1 skips the installer's default relabel of $MODPATH. Without this,
+# the directory can keep the root manager app's MLS categories, and Zygisk then
+# cannot pass its fd to zygote (get_module_dir fails).
+set_perm "$MODPATH" 0 0 0755
 set_perm_recursive "$MODPATH/zygisk" 0 0 0755 0644
 set_perm "$MODPATH/module.apk" 0 0 0644
 set_perm "$MODPATH/module.prop" 0 0 0644

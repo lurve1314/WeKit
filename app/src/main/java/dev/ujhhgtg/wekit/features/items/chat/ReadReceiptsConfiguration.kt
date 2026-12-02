@@ -8,10 +8,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
-data class ReadReceiptsConfiguration(
-    val thirdPartyUrl: String = "",
-    val pollIntervalSecs: Int = 5,
-)
+data class ReadReceiptsConfiguration(val thirdPartyUrl: String = "", val pollIntervalSecs: Int = 5)
 
 object ReadReceiptsConfigurationCodec {
     private const val SCHEMA_VERSION = 2
@@ -22,35 +19,33 @@ object ReadReceiptsConfigurationCodec {
             put("version", SCHEMA_VERSION)
             put("thirdPartyUrl", value.thirdPartyUrl)
             put("pollIntervalSecs", value.pollIntervalSecs)
-        }.toString()
+        }
+            .toString()
     }
 
     fun decode(value: String): ReadReceiptsConfiguration? = runCatching {
         val objectValue = DefaultJson.parseToJsonElement(value).jsonObject
-        val version = objectValue["version"]?.strictIntOrNull()
-        require(version == 1 || version == SCHEMA_VERSION)
-        val url = objectValue["thirdPartyUrl"]?.stringOrNull()
-            ?: error("missing third-party URL")
+        require(objectValue["version"]?.strictIntOrNull() == SCHEMA_VERSION)
         validate(
             ReadReceiptsConfiguration(
-                // Older snapshots could retain an invalid inactive URL; leave it unconfigured.
-                thirdPartyUrl = if (version == 1) {
-                    normalizeThirdPartyReadReceiptEndpoint(url) ?: ""
-                } else {
-                    url
-                },
-                pollIntervalSecs = objectValue["pollIntervalSecs"]?.strictIntOrNull()
-                    ?: error("missing poll interval"),
+                thirdPartyUrl =
+                    objectValue["thirdPartyUrl"]?.stringOrNull()
+                        ?: error("missing third-party URL"),
+                pollIntervalSecs =
+                    objectValue["pollIntervalSecs"]?.strictIntOrNull()
+                        ?: error("missing poll interval"),
             ),
         )
-    }.getOrNull()
+    }
+        .getOrNull()
 
     private fun validate(value: ReadReceiptsConfiguration): ReadReceiptsConfiguration {
         require(value.pollIntervalSecs > 0)
         if (value.thirdPartyUrl.isEmpty()) return value
-        val endpoint = requireNotNull(normalizeThirdPartyReadReceiptEndpoint(value.thirdPartyUrl)) {
-            "invalid third-party server URL"
-        }
+        val endpoint =
+            requireNotNull(normalizeThirdPartyReadReceiptEndpoint(value.thirdPartyUrl)) {
+                "invalid third-party server URL"
+            }
         return value.copy(thirdPartyUrl = endpoint)
     }
 

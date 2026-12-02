@@ -27,7 +27,7 @@ WeKit 使用英语作为源语言，并维护简体中文和繁体中文翻译�
 - 仅技术用途的资源在英语源目录标记 `translatable="false"`，不要复制到目标目录。
 - 不要使用 Weblate flag 或 Android `tools:ignore` 隐藏真实的占位符或 markup 错误。
 
-以下内容不是可翻译 UI：日志、SQL、协议常量、DexKit/宿主匹配锚点、类名和成员名、微信
+以下内容不是可翻译 UI：日志、SQL、协议常量、解析/宿主匹配锚点、类名和成员名、微信
 原始字符串、偏好键、缓存键、URL、包名和脚本标识符。术语表只规定面向用户的措辞，不授权
 翻译同名的技术值。
 
@@ -48,12 +48,12 @@ rebase，以免破坏 Weblate 的 Git 同步历史。简体和繁体资源在首
 
 ```bash
 ./x i18n-check
-./x build
+./x payload build
 git diff --check
 ```
 
 `./x i18n-check` 检查资源目录、XML、重复/仅目标 key、资源类型、markup、复数和格式参数。
-完整构建必须使用 `./x build`，以同步刷新 Rust native 库和 APK。
+完整构建必须使用 `./x payload build`，以同步刷新 Rust native 库和 payload APK。
 
 ## 许可与署名
 
