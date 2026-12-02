@@ -26,6 +26,9 @@ on:
 
 permissions:
   contents: read
+  # top.yukonga.miuix.kmp snapshots live in GitHub Packages; without this the
+  # GITHUB_TOKEN is anonymous there and :bootstrap fails to resolve them.
+  packages: read
 
 jobs:
   build:
