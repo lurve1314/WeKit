@@ -30,7 +30,10 @@ aboutlibraries = "15.3.0"
 kotlinpoet = "2.4.0"
 biometric = "1.2.0-alpha05"
 browser = "1.10.0"
-miuix = "0.9.4-fc455d9a-SNAPSHOT"
+# 0.9.4-fc455d9a-SNAPSHOT lives in compose-miuix-ui's private GitHub Packages,
+# which a fork cannot read (anonymous 401, foreign token 404). Pin the released
+# 0.9.4 from Maven Central so the fork builds.
+miuix = "0.9.4"
 materialkolor = "5.0.1"
 markwon = "4.6.2"
 annotation = "1.11.0"
