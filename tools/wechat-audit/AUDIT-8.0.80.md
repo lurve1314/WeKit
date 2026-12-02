@@ -76,6 +76,23 @@ modifier mask, nested field/annotation constraint).
 `WeConversationListViewApi` stopped over-constraining `returnType = "void"`.
 Both are on `dev`; `master` (and therefore the fork's `master`) predates them.
 
+## Google Play build (8.0.80 / 3202, App Bundle)
+
+`WeChat_8.0.80(3202).apks` -> `base.apk` carries all 18 dex (the splits only carry
+native libs, density and language resources). `BUILD_TAG` is
+`Android_Wechat_RELEASE_GP_AppBundle`, i.e. `HostInfo.isHostGooglePlay == true`.
+
+| check | domestic 3220 | Play 3202 |
+|---|---|---|
+| string anchors absent | 21 | 21 (same set) |
+| bound classes present | 60/60 | 60/60 |
+| empty `searchPackages` prefixes | 2 | 2 (same) |
+| matcher SQL check | 20 OK / 6 ambiguous / 0 fail | 22 OK / 4 ambiguous / 0 fail |
+
+The Play build differs only in which matchers are uniquely resolvable with the
+constraints this harness models; nothing new is missing. Both builds need no
+resolver change.
+
 ## Reproducing
 
 ```bash
