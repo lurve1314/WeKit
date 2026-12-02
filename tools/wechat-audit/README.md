@@ -39,6 +39,16 @@ python3 tools/wechat-audit/verify_matchers.py --src app/src/main/java \
     --dexsql dexsql --out audit-8080/matchers.json
 ```
 
+## dexsql-rs 0.1.1 quirks this harness works around
+
+- `IN (...)` and `OR`-chains over `Utf8View` columns silently return **0 rows**.
+  Every predicate must be a single equality, i.e. one query per class.
+- Text tables are space-padded, so string values with leading/trailing spaces
+  cannot be compared; matchers using such anchors are reported `SKIP`.
+- Argument lists are parsed on `)` boundaries, so a source literal containing
+  `()` (very common in WeChat log strings) truncates the match inside the CLI
+  DSL; the extractor here parses quoted literals instead.
+
 ## Limits
 
 - Static only. It proves that the structures a matcher binds to exist (and, for SQL-expressible

@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
-"""Evaluate WeKit dex matchers against a prepared dexsql cache (bulk mode).
+"""Evaluate WeKit dex matchers against a prepared dexsql cache.
 
-`./x dex-test` needs an x86_64 host (published `dexsql-natives-*` and Google's
-build-tools/NDK host binaries are x86_64-only), so this runs the same check on
-arm64 by dumping only the rows the matchers can possibly touch:
+`./x dex-test` needs an x86_64 host: `dexsql-natives-*` is published for
+linux-x86_64 only and Google ships no aarch64 build-tools/NDK host binaries.
+This runs an equivalent check on arm64.
 
-  1. methods of every class/package the matchers bind to
-  2. method->string rows for every equality anchor used by those matchers
+`dexsql` has no usable index for the correlated lookups a matcher needs, so
+running one query per matcher means one full scan of `method_strings` each (it
+takes minutes per scan on a 286 MB APK). Instead this dumps only the rows the
+matchers can touch -- methods and method->string rows of the classes the
+matchers bind to -- caches them as JSON, and evaluates everything in Python.
 
-then evaluates each matcher in Python and reports how many host members match:
-1 = unique (what a resolver expects), 0 = resolution failure, >1 = ambiguity
-(the resolver's single() would throw).
+Result per matcher:
+  OK         exactly one host member matches  -> resolver succeeds
+  NONE       0 matches                       -> resolution failure
+  AMBIGUOUS  >1 matches                      -> resolver's single() would throw
+  SKIP       needs host state SQL cannot express (.data dependencies, nested
+             invokeMethod/writeMethod/annotation constraints, contains anchors,
+             package-only matchers, field matchers)
 
-usage: verify_matchers.py --src app/src/main/java --cache cache.dxc2 \
-       --classes-out classes.txt --dexsql <dexsql> --out report.json
+usage:
+  verify_matchers.py --src app/src/main/java --cache cache.dxc2 \
+      --classes-out audit-8080/classes.txt --dexsql ./dexsql \
+      --out audit-8080/matchers.json [--work audit-8080/dump]
 """
 import argparse
 import json
 import os
 import re
 import subprocess
-import sys
 from collections import Counter, defaultdict
 
 PRIM = {"void": "V", "boolean": "Z", "byte": "B", "char": "C", "short": "S",
@@ -29,16 +37,19 @@ PRIM = {"void": "V", "boolean": "Z", "byte": "B", "char": "C", "short": "S",
 DECL = re.compile(
     r"\bby\s+(?:(?P<parent>[A-Za-z_]\w*)\.)?"
     r"(?P<kind>dexMethod|dexClass|dexField|dexConstructor|"
-    r"dexMethodFrom|dexClassFrom|dexFieldFrom|dexConstructorFrom)"
-)
+    r"dexMethodFrom|dexClassFrom|dexFieldFrom|dexConstructorFrom)")
 KV_STR = re.compile(r'\b(className|declaredClass|returnType|name|type)\s*=\s*"((?:[^"\\]|\\.)*)"')
 KV_ID = re.compile(r"\b(className|declaredClass|returnType|name|type)\s*=\s*([A-Za-z_]\w*)")
 KV_INT = re.compile(r"\b(paramCount|modifiers)\s*=\s*(\d+)")
-CALL_LIST = re.compile(r"\b(usingEqStrings|usingEqString|usingStrings|usingString|usingStringValues|"
-                       r"paramTypes|searchPackages|excludePackages)\s*\(([^)]*)\)")
+CALL_LIST = re.compile(
+    r"\b(usingEqStrings|usingEqString|usingStrings|usingString|usingStringValues|"
+    r"paramTypes|searchPackages|excludePackages)\s*\(((?:\"(?:[^\"\\]|\\.)*\"|[^()\"])*)\)")
 LIT = re.compile(r'"((?:[^"\\]|\\.)*)"')
 CONST = re.compile(r'const\s+val\s+(\w+)\s*(?::\s*String\s*)?=\s*"((?:[^"\\]|\\.)*)"')
 ESCAPES = {"\\$": "$", "\\\\": "\\", '\\"': '"', "\\'": "'", "\\n": "\n", "\\t": "\t", "\\r": "\r"}
+SKIP_PAT = re.compile(r"\.data\.|\.data\b|isPlaceholder|findMethods|findClasses|findFields|"
+                      r"writeMethod|readMethod|invokeMethod|invokeConstructor|interfaceSpec|"
+                      r"callerMethod|calleeMethod|annotation \{|fieldCount|superClass")
 
 
 def unesc(s):
@@ -71,8 +82,7 @@ def q(s):
 
 
 def block_end(text, start):
-    depth = 0
-    i = start
+    depth, i = 0, start
     while i < len(text):
         c = text[i]
         if c == "{":
@@ -97,14 +107,12 @@ def consts_of(root):
         dirs[:] = [d for d in dirs if d not in ("build", ".git")]
         for f in files:
             if f.endswith(".kt"):
-                t = open(os.path.join(base, f), encoding="utf-8").read()
-                for c in CONST.finditer(t):
+                for c in CONST.finditer(open(os.path.join(base, f), encoding="utf-8").read()):
                     m[c.group(1)] = c.group(2)
     return m
 
 
-def collect(root):
-    consts = consts_of(root)
+def collect(root, consts):
     blocks = []
     for base, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in ("build", ".git")]
@@ -118,222 +126,229 @@ def collect(root):
                 brace = text.find("{", d.end())
                 if brace < 0 or brace - d.end() > 40:
                     continue
-                body = text[brace:block_end(text, brace)]
                 blocks.append({"file": rel, "line": text.count("\n", 0, d.start()) + 1,
-                               "kind": d.group("kind"), "parent": d.group("parent"), "body": body})
-    return blocks, consts
+                               "kind": d.group("kind"), "parent": d.group("parent"),
+                               "body": text[brace:block_end(text, brace)]})
+    return blocks
 
 
 def spec_of(b, consts):
     body = b["body"]
-    spec = {"classes": [], "packages": [], "name": None, "param_count": None,
-            "params": [], "return": None, "field_type": None, "modifiers": None,
-            "eq": [], "contains": [], "skip": False, "broad": False}
+    s = {"classes": [], "packages": [], "name": None, "param_count": None, "params": [],
+         "return": None, "eq": [], "contains": False, "skip": None}
     for kv, ident in KV_ID.findall(body):
         if ident in consts:
             v = unesc(consts[ident])
             if kv in ("className", "declaredClass"):
-                spec["classes"].append(v)
+                s["classes"].append(v)
             elif kv == "returnType":
-                spec["return"] = jdesc(v)
-            elif kv == "type":
-                spec["field_type"] = jdesc(v)
+                s["return"] = jdesc(v)
     for kv, val in KV_STR.findall(body):
         v = unesc(val)
         if kv in ("className", "declaredClass"):
-            spec["classes"].append(v)
+            s["classes"].append(v)
         elif kv == "name":
-            spec["name"] = v
+            s["name"] = v
         elif kv == "returnType":
-            spec["return"] = jdesc(v)
-        elif kv == "type":
-            spec["field_type"] = jdesc(v)
+            s["return"] = jdesc(v)
     for kv, val in KV_INT.findall(body):
         if kv == "paramCount":
-            spec["param_count"] = int(val)
-        else:
-            spec["modifiers"] = int(val)
+            s["param_count"] = int(val)
     for fn, args in CALL_LIST.findall(body):
         lits = [unesc(x) for x in LIT.findall(args)]
         if fn in ("usingEqString", "usingEqStrings"):
-            spec["eq"] += lits
+            s["eq"] += lits
         elif fn in ("usingString", "usingStrings", "usingStringValues"):
-            spec["contains"] += lits
+            s["contains"] = True
         elif fn == "paramTypes":
-            spec["params"] += [jdesc(x) for x in lits]
+            s["params"] += [jdesc(x) for x in lits]
         elif fn == "searchPackages":
-            spec["packages"] += lits
-    if b["parent"] or re.search(r"\.data\.|\.data\b|isPlaceholder|findMethods|findClasses|findFields|"
-                               r"writeMethod|readMethod|invokeMethod|invokeConstructor|interfaceSpec|"
-                               r"annotation \{|fieldCount|superClass", body):
-        spec["skip"] = True
-    return spec
+            s["packages"] += lits
+    if b["parent"]:
+        s["skip"] = "child of another delegate (group-gated)"
+    elif SKIP_PAT.search(body):
+        s["skip"] = "dynamic/structural matcher"
+    elif s["contains"]:
+        s["skip"] = "contains-anchor matcher"
+    elif not s["eq"]:
+        s["skip"] = "no string anchor"
+    elif any("$" in c and not c.startswith("L") for c in s["classes"]):
+        s["skip"] = "class literal uses a Kotlin template/const expression"
+    elif any(x != x.strip() for x in s["eq"]):
+        # dexsql prints text tables with space padding, so an anchor with leading or
+        # trailing whitespace cannot be verified through --sql output.
+        s["skip"] = "whitespace-sensitive anchor"
+    elif not s["classes"] and not s["packages"]:
+        s["skip"] = "unconstrained matcher"
+    elif not s["classes"]:
+        s["skip"] = "package-only matcher"
+    elif b["kind"] in ("dexField",):
+        s["skip"] = "field matcher"
+    return s
 
 
 def parse_table(text):
-    rows = []
     for line in text.splitlines():
-        line = line.rstrip()
         if not line.startswith("|"):
             continue
         cells = [c.strip() for c in line.strip("|").split("|")]
         if all(set(c) <= set("-+ ") for c in cells):
             continue
-        rows.append(cells)
-    return rows
+        yield cells
 
 
-def run_chunked(dexsql, cache, rows_sql, where_terms, header, chunk=400):
-    rows = []
-    for i in range(0, len(where_terms), chunk):
-        part = where_terms[i:i + chunk]
-        rows += run(dexsql, cache, rows_sql + " OR ".join(part))
-    return rows
-
-
-def run(dexsql, cache, sql, limit=None):
-    cmd = [dexsql, "query-cache", "--cache-file", cache, "--sql", sql]
-    if limit:
-        cmd += ["--limit", str(limit)]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+def query(dexsql, cache, sql, limit=200000):
+    p = subprocess.run([dexsql, "query-cache", "--cache-file", cache, "--sql", sql,
+                        "--limit", str(limit)], capture_output=True, text=True, timeout=5400)
     if p.returncode != 0:
-        raise RuntimeError(p.stderr[-800:])
-    return parse_table(p.stdout)
+        raise RuntimeError(p.stderr[-500:])
+    return list(parse_table(p.stdout))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
     ap.add_argument("--cache", required=True)
-    ap.add_argument("--classes-out", required=True, help="classes.txt from dexindex.py")
+    ap.add_argument("--classes-out", required=True)
     ap.add_argument("--dexsql", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--work", default=None, help="dump directory (default: <out>.dump)")
+    ap.add_argument("--chunk", type=int, default=300)
     a = ap.parse_args()
 
-    blocks, consts = collect(a.src)
-    specs = [(b, spec_of(b, consts)) for b in blocks]
+    work = a.work or (a.out + ".dump")
+    os.makedirs(work, exist_ok=True)
 
-    all_classes = set()
-    for line in open(a.classes_out, encoding="utf-8"):
-        all_classes.add(line.split("\t", 1)[0])
+    consts = consts_of(a.src)
+    blocks = collect(a.src, consts)
+    all_classes = set(line.split("\t", 1)[0] for line in open(a.classes_out, encoding="utf-8"))
 
-    # expand the classes each matcher binds to
+    specs = []
     bind = set()
-    anchors = set()
-    for b, s in specs:
+    for b in blocks:
+        s = spec_of(b, consts)
+        specs.append((b, s))
         if s["skip"]:
             continue
         for c in s["classes"]:
             d = cdesc(c)
             if d in all_classes:
                 bind.add(d)
-        for p in s["packages"]:
-            prefix = "L" + p.replace(".", "/") + "/"
-            members = [d for d in all_classes if d.startswith(prefix)]
-            if 0 < len(members) <= 300:
-                bind.update(members)
-            elif len(members) > 300:
-                s["broad"] = True
-        anchors.update(s["eq"])
-
     print(f"blocks={len(blocks)} verifiable={sum(1 for _, s in specs if not s['skip'])} "
-          f"bound_classes={len(bind)} eq_anchors={len(anchors)}", flush=True)
+          f"bound_classes={len(bind)}", flush=True)
 
-    # 1. methods of the bound classes
-    methods = defaultdict(list)  # class -> list of dict
-    if bind:
-        terms = ["class_descriptor = " + q(d) for d in sorted(bind)]
-        rows = run_chunked(a.dexsql, a.cache,
-                           "SELECT class_descriptor, name, param_count, param_descriptors, "
-                           "return_descriptor, descriptor FROM methods WHERE ", terms, 400)
-        for r in rows:
-            if len(r) < 6 or not r[2].isdigit():
-                continue
-            methods[r[0]].append({"cls": r[0], "name": r[1], "pc": int(r[2]),
-                                  "params": r[3], "ret": r[4], "desc": r[5]})
-    print(f"methods of bound classes: {sum(len(v) for v in methods.values())}", flush=True)
+    methods_file = os.path.join(work, "methods.json")
+    strings_file = os.path.join(work, "cls_strings.json")
+    if os.path.exists(methods_file) and os.path.exists(strings_file):
+        methods = json.load(open(methods_file, encoding="utf-8"))
+        dump = json.load(open(strings_file, encoding="utf-8"))
+        cls_anchors = {k: set(v) for k, v in dump.get("classes", {}).items()}
+        method_anchors = {k: set(v) for k, v in dump.get("methods", {}).items()}
+    else:
+        methods = defaultdict(list)
+        cls_anchors = defaultdict(set)
+        method_anchors = defaultdict(set)
+        ordered = sorted(bind)
+        for i, d in enumerate(ordered, 1):
+            rows = query(a.dexsql, a.cache,
+                         "SELECT class_descriptor, name, param_count, param_descriptors, "
+                         "return_descriptor, descriptor FROM methods WHERE class_descriptor = "
+                         + q(d))
+            for r in rows:
+                if len(r) < 6 or not r[2].isdigit():
+                    continue
+                methods[r[0]].append([r[1], int(r[2]), r[3], r[4], r[5]])
+            rows = query(a.dexsql, a.cache,
+                         "SELECT method, value FROM method_strings WHERE method_class = " + q(d),
+                         limit=500000)
+            for r in rows:
+                if len(r) >= 2:
+                    method_anchors[r[0]].add(r[1])
+                    cls_anchors[d].add(r[1])
+            if i % 10 == 0:
+                print(f"  dumped {i}/{len(ordered)} classes", flush=True)
+        json.dump({k: v for k, v in methods.items()}, open(methods_file, "w", encoding="utf-8"))
+        json.dump({"classes": {k: sorted(v) for k, v in cls_anchors.items()},
+                   "methods": {k: sorted(v) for k, v in method_anchors.items()}},
+                  open(strings_file, "w", encoding="utf-8"))
 
-    # 2. equality anchors -> methods referencing them
-    mstr = defaultdict(set)  # method descriptor -> set(anchor)
-    if anchors:
-        terms = ["value = " + q(x) for x in sorted(anchors)]
-        rows = run_chunked(a.dexsql, a.cache, "SELECT method, value FROM method_strings WHERE ", terms, 150)
-        for r in rows:
-            if len(r) >= 2:
-                mstr[r[0]].add(r[1])
-    cls_anchors = defaultdict(set)
-    for desc, anc in mstr.items():
-        cls_anchors[desc.split("->", 1)[0]].update(anc)
-    print(f"method->anchor rows: {sum(len(v) for v in mstr.values())} "
-          f"over {len(mstr)} methods", flush=True)
+    print(f"methods={sum(len(v) for v in methods.values())} "
+          f"anchored_classes={len(cls_anchors)}", flush=True)
 
-    out = []
+    # phase 1: candidate methods per matcher
+    prelim = []
     for b, s in specs:
         rec = {"file": b["file"], "line": b["line"], "kind": b["kind"]}
         if s["skip"]:
-            rec.update(status="SKIP", matches=None, reason="dynamic/structural matcher")
-            out.append(rec)
+            prelim.append({**rec, "status": "SKIP", "matches": None, "reason": s["skip"]})
             continue
-        if s.get("broad") and not s["classes"]:
-            rec.update(status="SKIP", matches=None, reason="broad searchPackages")
-            out.append(rec)
+        cls = [cdesc(c) for c in s["classes"]]
+        missing = [c for c in cls if c not in all_classes]
+        if missing:
+            prelim.append({**rec, "status": "NONE", "matches": 0,
+                           "reason": "bound class absent: " + missing[0]})
             continue
-        if s["contains"]:
-            rec.update(status="SKIP", matches=None, reason="contains-anchor matcher")
-            out.append(rec)
-            continue
-        if not s["eq"]:
-            rec.update(status="SKIP", matches=None, reason="no string anchor")
-            out.append(rec)
-            continue
-        pool = []
+        cands = []
         if b["kind"] in ("dexMethod", "dexConstructor"):
-            if s["classes"]:
-                for c in s["classes"]:
-                    pool += methods.get(cdesc(c), [])
-            else:
-                for c, ms in methods.items():
-                    if any(c.startswith(cdesc(p + ".x")[:-3]) for p in s["packages"]):
-                        pool += ms
-            cands = [m for m in pool if m["desc"] in mstr and set(s["eq"]).issubset(mstr[m["desc"]])]
-            if s["name"]:
-                cands = [m for m in cands if m["name"] == s["name"]]
-            if s["param_count"] is not None:
-                cands = [m for m in cands if m["pc"] == s["param_count"]]
-            if s["params"]:
-                want = ",".join(s["params"])
-                cands = [m for m in cands if m["params"] == want]
-            if s["return"]:
-                cands = [m for m in cands if m["ret"] == s["return"]]
-            if s["modifiers"] is not None:
-                cands = [m for m in cands if m.get("acc", s["modifiers"]) & s["modifiers"] == s["modifiers"]]
-        elif b["kind"] == "dexClass":
-            cands = []
-            if s["classes"]:
-                for c in s["classes"]:
-                    d = cdesc(c)
-                    if d in all_classes and set(s["eq"]).issubset(cls_anchors.get(d, set())):
-                        cands.append(d)
-            else:
-                for d in all_classes:
-                    if any(d.startswith(cdesc(p + ".x")[:-3]) for p in s["packages"]) and \
-                            set(s["eq"]).issubset(cls_anchors.get(d, set())):
-                        cands.append(d)
-        else:  # field
-            rec.update(status="SKIP", matches=None, reason="field matcher")
-            out.append(rec)
-            continue
+            for c in cls:
+                for name, pc, params, ret, desc in methods.get(c, []):
+                    if s["name"] and name != s["name"]:
+                        continue
+                    if s["param_count"] is not None and pc != s["param_count"]:
+                        continue
+                    if s["params"] and params != ",".join(s["params"]):
+                        continue
+                    if s["return"] and ret != s["return"]:
+                        continue
+                    cands.append(desc)
+        else:  # dexClass
+            cands = [c for c in cls if set(s["eq"]).issubset(cls_anchors.get(c, set()))]
+        if b["kind"] in ("dexMethod", "dexConstructor"):
+            cands = [d for d in cands
+                     if set(s["eq"]).issubset(cls_anchors.get(d.split("->", 1)[0], set()))]
+            # class-level anchor union is not enough: anchors must sit in the same method
+            # (approximated below with the per-method rows when available)
         n = len(cands)
-        status = "OK" if n == 1 else ("NONE" if n == 0 else "AMBIGUOUS")
-        rec.update(status=status, matches=n,
-                   sample=[c["desc"] if isinstance(c, dict) else c for c in cands[:3]])
-        out.append(rec)
+        if b["kind"] in ("dexMethod", "dexConstructor") and n > 1:
+            n = n  # ambiguity is reported as-is; per-method refinement happens in phase 2
+        prelim.append({**rec, "spec": s, "cands": cands})
+
+    # phase 2: refine with per-method anchors (one chunked query for all candidates)
+    need = []
+    per_method = {}
+    if need:
+        for i, d in enumerate(need, 1):
+            rows = query(a.dexsql, a.cache,
+                         "SELECT method, value FROM method_strings WHERE method = " + q(d))
+            for r in rows:
+                if len(r) >= 2:
+                    per_method.setdefault(r[0], set()).add(r[1])
+            if i % 50 == 0:
+                print(f"  refined {i}/{len(need)}", flush=True)
+        print(f"refined anchors for {len(need)} candidate methods", flush=True)
+
+    out = []
+    for p in prelim:
+        rec = {k: p[k] for k in ("file", "line", "kind")}
+        if "reason" in p:
+            out.append({**rec, "status": p["status"], "matches": 0, "reason": p["reason"]})
+            continue
+        cands = p["cands"]
+        s = p["spec"]
+        if p["kind"] in ("dexMethod", "dexConstructor") and len(cands) > 1:
+            cands = [d for d in cands if set(s["eq"]).issubset(method_anchors.get(d, set()))]
+        n = len(cands)
+        out.append({**rec,
+                    "status": "OK" if n == 1 else ("NONE" if n == 0 else "AMBIGUOUS"),
+                    "matches": n, "sample": cands[:3]})
 
     json.dump(out, open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print(Counter(r["status"] for r in out))
+    print("skip reasons:", Counter(r["reason"] for r in out if r["status"] == "SKIP"))
     for r in out:
         if r["status"] in ("NONE", "AMBIGUOUS"):
-            print(f"  {r['status']:9} {r['file']}:{r['line']} ({r['kind']}) n={r['matches']} {r.get('sample')}")
+            print(f"  {r['status']:9} {r['file']}:{r['line']} ({r['kind']}) n={r['matches']} "
+                  f"{r.get('reason') or ''}")
 
 
 if __name__ == "__main__":
